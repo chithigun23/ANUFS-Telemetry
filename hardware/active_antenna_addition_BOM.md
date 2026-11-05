@@ -74,11 +74,39 @@ J9 and J10 (also RFPC-SMA27-F) are joined only to each other on net `ANT3`. They
 
 ## Firmware TODO
 
-- U10 and U13 identify themselves as base and rover automatically when wired as above (per the moving-base note). No special configuration is required for the pairing.
-- Enable `$PQTMTAR` with `$PQTMCFGMSGRATE,W,PQTMTAR,1,1` as in the note. The note says the message is produced by the rover and output by the base. **Confirm on the bench** which module receives the enable command and that `$PQTMTAR` appears on U10's UART1.
+- U10 and U13 identify themselves as base and rover automatically when wired as above (per the moving-base note). No special configuration is required for the pairing. Bench result (2026-11-03): no configuration was needed for U10's side of the module-to-module link to come up (see "Bench findings" below). Whether the pairing gives a heading is still open.
+- Enable `$PQTMTAR` with `$PQTMCFGMSGRATE,W,PQTMTAR,1,1` as in the note. The note says the message is produced by the rover and output by the base. **Confirmed on the bench (2026-11-03):** the enable command sent to U10 on UART1 returns OK and U10 then outputs about 10 `$PQTMTAR` per second on its UART1 to the MCU. The output is **off by default** after a module power cycle (rate 0) and the setting is volatile, not kept unless `$PQTMSAVEPAR` is sent, so the logger must enable it every start. **Still to confirm:** the heading content (see below).
 - Position fix interval is `$PAIR050` (100 to 1000 ms, default 100 ms for LC29H(EA)). Above 1 Hz only RMC and GGA output at the fast rate. At 10 Hz use UART baud 460800 or higher (`$PAIR864`); the protocol spec warns of lost messages below that.
 - 10 Hz has been reported in the field to give worse RTK-Fixed stability than 1 to 5 Hz. Make the rate configurable and test both.
 - STM32 side: UART4 (AF8) on PA0/PA1 reads U10's NMEA and `$PQTMTAR`. See [../software/README.md](../software/README.md).
+
+## Bench findings (2026-11-03)
+
+Measured on the real board with the test programs in `software/firmware/src/bin` (details in `software/firmware/BENCH-NOTES.md`). U10 reports firmware `LC29HEANR11A04S_RSA` dated 2025/04/02.
+
+**Heading: not solved yet, cause open.** With both antennas connected, fix quality 1 and 7 to 8 satellites, the `$PQTMTAR` sentences from U10 show quality 1, baseline 0.000, empty heading and pitch fields and 16 to 18 used satellites: no heading solution. The cause has not been found.
+
+**U10's side of the module-to-module link is healthy (confirmed).** The `CORRECTION` net (U10 pin 18 TXD2 to U13 pin 21 RXD1) was sniffed on the MCU: 921600 baud, 0 UART errors, exactly 10 frames per second. Every frame is a proprietary frame, not RTCM3 (0 valid RTCM3 frames): preamble `0xFB 0x53`, id `0x1D02` (u16 little-endian), length (u16 little-endian), payload, 2-byte check. Payload lengths seen were 416, 456 and 496 bytes, in steps of 40. *Inference:* one 40-byte record per tracked signal; the payload appears to start with a double (GPS time of week in seconds) and the u16 `0x098B` = 2443 (GPS week). The format is not documented in the repo.
+
+**The `HEADING` net (U13 TXD1 pin 20 to U10 RXD2 pin 19) has not been observed yet.** The heading fault is therefore on U13's side or on that link. Check it next. When probing, note that U10 pins 18 and 19 are adjacent: bridging them by accident connects two outputs.
+
+**U10 query results (confirmed):**
+
+| Command | Reply | Meaning |
+|---|---|---|
+| `$PAIR051` | `PAIR051,100` | fix interval 100 ms |
+| `$PAIR865,0,0` | `PAIR865,460800` | UART1 (to the MCU) baud rate |
+| `$PAIR865,0,1` | `PAIR865,921600` | UART2 (the module-to-module link) baud rate |
+| `$PQTMCFGRCVRMODE,R` | `PQTMCFGRCVRMODE,OK,1` | receiver mode 1 |
+| `$PQTMCFGMSGRATE,R,PQTMTAR,1` | `OK,PQTMTAR,1,1` | once enabled |
+
+*Unverified:* third-party documents list receiver mode 1 as rover and 2 as base; what a working moving-base U10 should read is not known, so whether mode 1 is correct for U10 is open.
+
+**No raw RTCM3 observations through the MCU's UART1 (confirmed).** `$PAIR432,1` and `$PAIR436,1` were refused (`PAIR001,432,2` and `PAIR001,436,2`; accepted commands return 0) and no RTCM3 frame appears on U10's UART1 in this mode. Raw observations for PPK are therefore not available through the MCU. The logger must not send those commands.
+
+**1PPS and clock (confirmed).** U13 and U10 1PPS each gave 45 pulses in 45 s with a fix, and the MCU clock agreed with the GNSS second to -8 ppm (limit 200). Signals were only 32 to 36 dB-Hz (partial sky view), so this says nothing about antenna performance.
+
+**Reset line (confirmed).** PC6 through Q2 is active high: the module is silent while PC6 is high and talks again about 100 ms after release.
 
 ## Bandpass filtering: decided against, not implementing
 

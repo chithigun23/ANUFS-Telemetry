@@ -88,10 +88,14 @@ Checks:
 - `probe-rs info` (or your probe's tool) reads the chip ID. If it cannot, check Y1 soldering and the reset button first.
 - Plug the USB-C into your PC: it should be powered (R32 and R33 present the 5.1k resistors a host needs). The PC will not see a USB device until firmware runs.
 
+**Debug link on the bench (2026-11-03):** the probe used was the ST-Link V2-1 of a 32L476GDISCOVERY (firmware V2J45M31) on J12. Attaching with `probe-rs` to read the log works, but flashing with `probe-rs` was unreliable (SwdApFault, failed erase, corrupted writes; images of about 22 KB verified reliably, images of about 44 to 64 KB often failed) and `probe-rs` cannot go below 100 kHz. Flashing with STM32CubeProgrammer at a lower SWD clock worked. The working steps are in `software/firmware/BENCH-NOTES.md`, section 2. A different probe may behave differently.
+
 ### Stage 5: LEDs
 Fit: U8, U9, R30, R31, R24, R25, R26, LED1 to LED5.
 
 Check: the bring-up app's LED test (below). Orientation of the LEDs is the likely mistake: confirm both colours light.
+
+**Known issue on the first board (2026-11-03), under investigation:** both LED drivers (U8, U9) fail I2C initialisation with a timeout. The `led_diag` test (software/firmware/src/bin) found that SCL (PA8) and RESET (PB5) move their nets, but SDA (PB4) driven low, open-drain or push-pull, still reads high: the `SDA_LED` net is stuck high independent of PB4. Suspects (a hypothesis, not yet checked): a solder bridge from SDA to 3.3 V on U8/U9 pins 19/20, or an open joint on U6 pin 56 (PB4). This is a hardware fault, not a firmware one: the `led_test` pin assignments match the netlist (SCL PA8, SDA PB4, RESET PB5, U8 at 0x40, U9 at 0x41). The status LEDs cannot work until it is fixed. Whether the logger copes with dead LED drivers is unverified: the logger has not been run.
 
 ### Stage 6: IMU
 Fit: U3 (LGA) and R20. Check: the bring-up app's IMU test (WHO_AM_I reads 0x6B).
