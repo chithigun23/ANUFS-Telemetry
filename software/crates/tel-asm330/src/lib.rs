@@ -83,7 +83,10 @@ pub enum Odr {
     Hz104 = 4,
     /// 208 Hz.
     Hz208 = 5,
-    /// 416 Hz.
+    /// 416 Hz nominal. The board IMU (ASM330, U3) measured 441.7 Hz on the real
+    /// board (832 samples in 1.88 s, no gaps); the datasheet tolerance has not
+    /// been checked, so do not assume the exact nominal rate when converting
+    /// sample counts to time.
     Hz416 = 6,
     /// 833 Hz.
     Hz833 = 7,

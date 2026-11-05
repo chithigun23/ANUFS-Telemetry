@@ -165,7 +165,9 @@ pub struct SessionInfo {
     pub can1_bitrate: u32,
     /// CAN2 bit rate in bit/s (0 if unknown).
     pub can2_bitrate: u32,
-    /// IMU output data rate in Hz.
+    /// Board IMU (ASM330, U3) configured (nominal) output data rate in Hz. The
+    /// real rate measured 441.7 Hz against 416 configured, so use the sample
+    /// count of each window, not this value, to convert samples to time.
     pub imu_odr_hz: u16,
     /// Monotonic microseconds at session start.
     pub t_us: u64,

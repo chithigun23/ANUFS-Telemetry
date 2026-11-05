@@ -14,9 +14,10 @@
 //! Safe by default: nothing here drives an output into a load. The SD write test
 //! saves the blocks it uses and restores them afterwards.
 //!
-//! Status: compiled for the STM32H523 but never run on hardware. Every pin
-//! assignment comes from the netlist; expect to fix things when the first board
-//! is powered.
+//! Status: compiled for the STM32H523. This program as a whole has not been run
+//! on hardware; the same checks have been run one at a time with the test
+//! programs in this directory (see `README.md`). Every pin assignment comes from
+//! the netlist; expect to fix things the first time the whole program runs.
 
 #![no_std]
 #![no_main]
@@ -27,15 +28,17 @@ use board::{clock_config, probe_hse, LED_LEVEL, RED_BANK};
 use defmt::info;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
-use embassy_stm32::gpio::{Input, Level, Output, Pull, Speed};
+use embassy_stm32::gpio::{Flex, Input, Level, Output, Pull, Speed};
 use embassy_stm32::mode::{Async, Blocking};
 use embassy_stm32::time::{khz, mhz};
 use embassy_stm32::wdg::IndependentWatchdog;
 use embassy_stm32::{bind_interrupts, can, exti, i2c, interrupt, peripherals, sdmmc, spi, usart, Peri};
-use embassy_time::{with_timeout, Delay, Duration, Instant, Timer};
+use embassy_time::{block_for, with_timeout, Delay, Duration, Instant, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use tel_asm330::{Asm330, Config as ImuConfig, Scaled};
-use tel_nmea::{Command, LineAssembler, Message};
+use embassy_stm32::usart::{RingBufferedUartRx, UartTx};
+use static_cell::StaticCell;
+use tel_nmea::{Command, LineAssembler, Message, PqtmResult, Tar};
 use tel_selftest::{
     boot_signature, can_loopback, clock_vs_pps, detail, gnss_fix, gnss_stream, imu_static, led_drivers, pps, readback,
     sd_card, Detail, GnssTally, Group, Outcome, Report,
@@ -115,7 +118,8 @@ fn system_checks(r: &mut Rep, hse_ok: bool) {
         Detail::text("crystal Y1 did not start (check Y1, C15, C16); running from the internal oscillator")
     };
     rec(r, Group::System, "sys.hse", (outcome, text));
-    rec(r, Group::System, "sys.uid", (Outcome::Info, detail!("device id {}", embassy_stm32::uid::uid_hex())));
+    // The device id is not read: embassy's uid_hex() takes a precise BusFault at 0x08FFF80B on this
+    // chip (first full run, 2026-11-05), and the id is informational only.
 }
 
 fn button_checks(
@@ -160,13 +164,61 @@ fn i2c_present(bus: &mut i2c::I2c<'static, Blocking, i2c::Master>, addr: u8) -> 
     bus.blocking_write_read(addr, &[0x00], &mut b).is_ok()
 }
 
+/// Both I2C lines must idle high (pull-ups R24 and R25) and the MCU must be able to pull each low.
+/// On the real board SDA read high however PB4 drove it, which only showed up as a bare I2C timeout;
+/// this names the line instead. Returns true when both lines are healthy.
+async fn led_bus_check(r: &mut Rep, scl: Peri<'_, peripherals::PA8>, sda: Peri<'_, peripherals::PB4>) -> bool {
+    let mut scl = Flex::new(scl);
+    let mut sda = Flex::new(sda);
+    scl.set_high();
+    sda.set_high();
+    scl.set_as_input_output(Speed::Low);
+    sda.set_as_input_output(Speed::Low);
+    Timer::after_micros(100).await;
+    let (scl_idle, sda_idle) = (scl.is_high(), sda.is_high());
+    scl.set_low();
+    sda.set_low();
+    Timer::after_micros(100).await;
+    let (scl_low, sda_low) = (scl.is_low(), sda.is_low());
+    scl.set_high();
+    sda.set_high();
+    Timer::after_micros(100).await;
+    let res = if !scl_idle || !sda_idle {
+        (
+            Outcome::Fail,
+            detail!(
+                "{}{} idle low: shorted to ground or held by a part (check R24/R25, U8/U9 pins 17-20)",
+                if scl_idle { "" } else { "SCL " },
+                if sda_idle { "" } else { "SDA" }
+            ),
+        )
+    } else if !scl_low {
+        (Outcome::Fail, Detail::text("SCL (PA8) cannot be pulled low: net held high, or open joint at U6 pin 41"))
+    } else if !sda_low {
+        (
+            Outcome::Fail,
+            Detail::text("SDA (PB4) cannot be pulled low: net held high (bridge, U8/U9 pins 19-20?) or open joint at U6 pin 56"),
+        )
+    } else {
+        (Outcome::Pass, Detail::text("SCL and SDA idle high and can be pulled low"))
+    };
+    let ok = res.0 == Outcome::Pass;
+    rec(r, Group::Sensors, "led.bus", res);
+    ok
+}
+
 async fn led_test(
     r: &mut Rep,
     i2c3: Peri<'static, peripherals::I2C3>,
-    scl: Peri<'static, peripherals::PA8>,
-    sda: Peri<'static, peripherals::PB4>,
+    mut scl: Peri<'static, peripherals::PA8>,
+    mut sda: Peri<'static, peripherals::PB4>,
     rst: Peri<'static, peripherals::PB5>,
 ) -> Option<Leds> {
+    if !led_bus_check(r, scl.reborrow(), sda.reborrow()).await {
+        // The drivers cannot answer on a broken bus, and the I2C attempts would only time out.
+        return None;
+    }
+
     // The reset pin of both drivers is released by driving it high.
     let reset = Output::new(rst, Level::Low, Speed::Low);
     Timer::after_millis(2).await;
@@ -326,9 +378,21 @@ async fn imu_test(
         (Outcome::Info, detail!("INT2 (PC5) idle level {} (not used by the firmware yet)", u8::from(int2.is_high()))),
     );
 
+    // The first samples after the sensor is switched on are not valid: the first reads full scale on
+    // every axis and the gyroscope takes about 25 ms to settle (seen on hardware with `imu_capture`).
+    // Read and drop 60 ms of data before judging.
+    let settle_end = Instant::now() + Duration::from_millis(60);
+    while Instant::now() < settle_end {
+        if matches!(imu.status(), Ok(s) if s.accel_ready && s.gyro_ready) {
+            let _ = imu.read_scaled();
+        }
+        Timer::after_micros(500).await;
+    }
+
     // Collect samples with the board at rest.
     let mut samples = [Scaled { accel_micro_g: [0; 3], gyro_mdps: [0; 3], temp_centi_c: 0 }; 48];
     let mut n = 0;
+    let (mut first_at, mut last_at): (Option<Instant>, Option<Instant>) = (None, None);
     let deadline = Instant::now() + Duration::from_millis(500);
     while n < samples.len() && Instant::now() < deadline {
         match imu.status() {
@@ -336,6 +400,9 @@ async fn imu_test(
                 if let (Ok(v), Some(slot)) = (imu.read_scaled(), samples.get_mut(n)) {
                     *slot = v;
                     n += 1;
+                    let now = Instant::now();
+                    first_at.get_or_insert(now);
+                    last_at = Some(now);
                 }
             }
             _ => {}
@@ -344,6 +411,18 @@ async fn imu_test(
     }
     let got = samples.get(..n).unwrap_or(&[]);
     rec(r, Group::Sensors, "imu.static", imu_static(got));
+    // Information only: the real board measured 441.7 Hz against the 416 Hz configured (6 percent
+    // high; the datasheet tolerance has not been checked), so the rate is shown, not judged.
+    if let (Some(a), Some(b), true) = (first_at, last_at, n >= 2) {
+        let span_us = (b - a).as_micros().max(1);
+        let tenths = u64::try_from(n - 1).unwrap_or(0).saturating_mul(10_000_000) / span_us;
+        rec(
+            r,
+            Group::Sensors,
+            "imu.rate",
+            (Outcome::Info, detail!("board IMU output {}.{} Hz measured (416 Hz configured)", tenths / 10, tenths % 10)),
+        );
+    }
 }
 
 // ------------------------------------------------------------------ CAN
@@ -368,6 +447,46 @@ async fn loop_frames(bus: &mut can::Can<'_>) -> (u32, u32, u32) {
         }
     }
     (sent, got, bad)
+}
+
+/// Drive TXD dominant for 100 us and check that RXD follows it down and back up. This goes through
+/// the TCAN337 transceiver and the open bus lines, so it needs no bus and does not use the FDCAN
+/// peripheral; the internal loopback below never touches the transceivers. Passed on both
+/// transceivers of the real board with nothing connected to J4 or J5.
+async fn can_pin_test<'a>(
+    r: &mut Rep,
+    name: &'static str,
+    txd: Peri<'a, impl embassy_stm32::gpio::Pin>,
+    rxd: Peri<'a, impl embassy_stm32::gpio::Pin>,
+) {
+    let rxd = Input::new(rxd, Pull::None);
+    let mut txd = Output::new(txd, Level::High, Speed::High);
+    Timer::after_millis(5).await;
+    let idle_high = rxd.is_high();
+    let (mut followed, mut released) = (0_u32, 0_u32);
+    for _ in 0..5 {
+        txd.set_low();
+        block_for(Duration::from_micros(100));
+        if rxd.is_low() {
+            followed += 1;
+        }
+        txd.set_high();
+        block_for(Duration::from_micros(100));
+        if rxd.is_high() {
+            released += 1;
+        }
+        Timer::after_millis(2).await;
+    }
+    let res = if !idle_high {
+        (Outcome::Fail, Detail::text("RXD low with TXD recessive: transceiver stuck, in silent mode, or RXD shorted low"))
+    } else if followed == 5 && released == 5 {
+        (Outcome::Pass, Detail::text("RXD follows TXD through the transceiver (5 of 5 pulses)"))
+    } else if followed == 0 {
+        (Outcome::Fail, Detail::text("RXD never went low with TXD dominant: check TXD, VCC, S pin and the CANH/CANL joints"))
+    } else {
+        (Outcome::Fail, detail!("RXD followed TXD only partly ({followed}/5 down, {released}/5 up): marginal joint"))
+    };
+    rec(r, Group::Sensors, name, res);
 }
 
 async fn can_internal_test(
@@ -471,9 +590,13 @@ async fn can_cross_test(
 struct Extra {
     fix_interval_ms: Option<u16>,
     acked: bool,
+    /// `$PQTMTAR` output rate reported by the module (0 = off).
+    tar_rate: Option<u8>,
+    /// The newest `$PQTMTAR` heading message.
+    last_tar: Option<Tar>,
 }
 
-async fn listen(uart: &mut usart::Uart<'static, Async>, window: Duration, t: &mut GnssTally, x: &mut Extra) {
+async fn listen(ring: &mut RingBufferedUartRx<'static>, window: Duration, t: &mut GnssTally, x: &mut Extra) {
     let end = Instant::now() + window;
     let mut asm = LineAssembler::new();
     let mut buf = [0_u8; 128];
@@ -482,7 +605,7 @@ async fn listen(uart: &mut usart::Uart<'static, Async>, window: Duration, t: &mu
         if now >= end {
             break;
         }
-        match with_timeout(end - now, uart.read_until_idle(&mut buf)).await {
+        match with_timeout(end - now, ring.read(&mut buf)).await {
             Ok(Ok(n)) => {
                 for &byte in buf.get(..n).unwrap_or(&[]) {
                     match asm.push(byte) {
@@ -491,6 +614,10 @@ async fn listen(uart: &mut usart::Uart<'static, Async>, window: Duration, t: &mu
                                 match &msg {
                                     Message::FixRate { interval_ms } => x.fix_interval_ms = Some(*interval_ms),
                                     Message::PairAck { .. } => x.acked = true,
+                                    Message::Pqtm { result: PqtmResult::OkMsgRate { rate, .. }, .. } => {
+                                        x.tar_rate = Some(*rate);
+                                    }
+                                    Message::Tar(tar) => x.last_tar = Some(*tar),
                                     _ => {}
                                 }
                                 t.feed(&msg);
@@ -508,10 +635,10 @@ async fn listen(uart: &mut usart::Uart<'static, Async>, window: Duration, t: &mu
     }
 }
 
-async fn send(uart: &mut usart::Uart<'static, Async>, cmd: Command<'_>) {
+async fn send(tx: &mut UartTx<'static, Async>, cmd: Command<'_>) {
     let mut out = [0_u8; 96];
     if let Ok(n) = cmd.encode(&mut out) {
-        let _ = uart.write(out.get(..n).unwrap_or(&[])).await;
+        let _ = tx.write(out.get(..n).unwrap_or(&[])).await;
     }
 }
 
@@ -526,19 +653,36 @@ async fn gnss_test(
     reset: Peri<'static, peripherals::PC6>,
 ) -> GnssTally {
     let mut cfg = usart::Config::default();
-    cfg.baudrate = 115_200;
-    let Ok(mut uart) = usart::Uart::new(uart4, rx, tx, dma_tx, dma_rx, Irqs, cfg) else {
+    cfg.baudrate = board::GNSS_BAUD;
+    let Ok(uart) = usart::Uart::new(uart4, rx, tx, dma_tx, dma_rx, Irqs, cfg) else {
         rec(r, Group::Gnss, "gnss.uart", (Outcome::Fail, Detail::text("UART4 configuration rejected")));
         return GnssTally::default();
     };
+    // Same receive setup as the logger: a DMA ring buffer. Reading with `read_until_idle` dropped
+    // bytes at 460800 baud on the real module (22 percent bad checksums against none here), which
+    // made a healthy module fail `gnss_stream`.
+    let (mut utx, urx) = uart.split();
+    static RING: StaticCell<[u8; 4096]> = StaticCell::new();
+    let mut ring = urx.into_ring_buffered(RING.init([0; 4096]));
+    ring.start_uart();
 
+    // The module is configured for `GNSS_BAUD`, which the UART already uses, so that rate is tried
+    // first with no change. After a change of rate the first stretch is unreliable (measured on the
+    // real module: about 44 percent of the bytes in the first 2 s), so it is listened to but not judged.
     let mut best = GnssTally::default();
     let mut found = false;
-    for baud in [115_200_u32, 460_800, 9_600, 38_400] {
-        let _ = uart.set_baudrate(baud);
+    let mut current = board::GNSS_BAUD;
+    for baud in [board::GNSS_BAUD, 115_200, 9_600, 38_400] {
+        if baud != current {
+            let _ = ring.set_baudrate(baud);
+            let _ = utx.set_baudrate(baud);
+            current = baud;
+            let (mut skip, mut skip_x) = (GnssTally::default(), Extra::default());
+            listen(&mut ring, Duration::from_millis(1500), &mut skip, &mut skip_x).await;
+        }
         let mut t = GnssTally { baud, ..GnssTally::default() };
         let mut x = Extra::default();
-        listen(&mut uart, Duration::from_millis(1500), &mut t, &mut x).await;
+        listen(&mut ring, Duration::from_millis(1500), &mut t, &mut x).await;
         info!("GNSS: {} baud -> {} good, {} bad sentences", baud, t.frames_ok, t.checksum_errors);
         if t.frames_ok > best.frames_ok || best.baud == 0 {
             best = t;
@@ -553,13 +697,18 @@ async fn gnss_test(
     if !found {
         return best;
     }
-    let _ = uart.set_baudrate(best.baud);
+    if best.baud != current {
+        let _ = ring.set_baudrate(best.baud);
+        let _ = utx.set_baudrate(best.baud);
+        let (mut skip, mut skip_x) = (GnssTally::default(), Extra::default());
+        listen(&mut ring, Duration::from_millis(1500), &mut skip, &mut skip_x).await;
+    }
 
     // Transmit path: ask for the fix interval and look for the answer.
     let mut t = GnssTally { baud: best.baud, ..GnssTally::default() };
     let mut x = Extra::default();
-    send(&mut uart, Command::Pair051).await;
-    listen(&mut uart, Duration::from_millis(1500), &mut t, &mut x).await;
+    send(&mut utx, Command::Pair051).await;
+    listen(&mut ring, Duration::from_millis(1500), &mut t, &mut x).await;
     let res = match (x.fix_interval_ms, x.acked) {
         (Some(ms), _) => (Outcome::Pass, detail!("module answered $PAIR051: fix interval {ms} ms")),
         (None, true) => (Outcome::Pass, Detail::text("module acknowledged $PAIR051")),
@@ -570,26 +719,67 @@ async fn gnss_test(
     };
     rec(r, Group::Gnss, "gnss.u10.tx", res);
 
+    // Heading output. `$PQTMTAR` is off after every module power cycle (rate 0, volatile unless
+    // saved), so read the setting and switch it on for this run if needed, then judge what arrives:
+    // no message at all is a fault, a message without a heading is only "not solved yet".
+    let mut t = GnssTally { baud: best.baud, ..GnssTally::default() };
+    let mut x = Extra::default();
+    send(&mut utx, Command::PqtmCfgMsgRateGet { name: "PQTMTAR", version: 1 }).await;
+    listen(&mut ring, Duration::from_millis(1500), &mut t, &mut x).await;
+    if x.tar_rate != Some(1) {
+        send(&mut utx, Command::PqtmCfgMsgRateSet { name: "PQTMTAR", rate: 1, version: 1 }).await;
+        listen(&mut ring, Duration::from_millis(1500), &mut t, &mut x).await;
+    }
+    let mut t = GnssTally { baud: best.baud, ..GnssTally::default() };
+    let mut x = Extra::default();
+    listen(&mut ring, Duration::from_millis(3000), &mut t, &mut x).await;
+    let res = match x.last_tar {
+        None => (
+            Outcome::Fail,
+            Detail::text("no $PQTMTAR from U10 after enabling it: check U13 power and the CORRECTION/HEADING link"),
+        ),
+        Some(tar) if tar.heading_e6.is_some() && tar.baseline_mm.unwrap_or(0) > 0 => (
+            Outcome::Pass,
+            detail!("heading solved: baseline {} mm, quality {}", tar.baseline_mm.unwrap_or(0), tar.quality.as_u8()),
+        ),
+        Some(tar) => (
+            Outcome::Info,
+            detail!(
+                "PQTMTAR arrives, no heading yet (quality {}, baseline {} mm, {} sv): needs sky view and a working U13 link",
+                tar.quality.as_u8(),
+                tar.baseline_mm.unwrap_or(0),
+                tar.used_sv.unwrap_or(0)
+            ),
+        ),
+    };
+    rec(r, Group::Gnss, "gnss.u10.heading", res);
+
     // Reset line: held asserted, the module must go silent; released, it must talk again.
-    // Polarity assumed active high through Q2 (unverified).
+    // PC6 is active high through Q2 (confirmed on hardware: the module is silent while PC6 is
+    // high and talks again about 100 ms after release).
     let mut rst = Output::new(reset, Level::Low, Speed::Low);
     rst.set_high();
     Timer::after_millis(100).await;
     let mut quiet = GnssTally { baud: best.baud, ..GnssTally::default() };
     let mut x = Extra::default();
-    let mut tmp = [0_u8; 64];
-    // drain what was in flight, then count bytes during the asserted window
-    let _ = with_timeout(Duration::from_millis(50), uart.read_until_idle(&mut tmp)).await;
-    listen(&mut uart, Duration::from_millis(800), &mut quiet, &mut x).await;
+    let mut tmp = [0_u8; 256];
+    // Drain what was queued before the reset: the 4096-byte ring holds about 57 sentences, and a
+    // single short read left them to be counted as "talking" (false FAIL, first full run 2026-11-05).
+    // Then count during the asserted window.
+    let drain_end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < drain_end {
+        let _ = with_timeout(Duration::from_millis(20), ring.read(&mut tmp)).await;
+    }
+    listen(&mut ring, Duration::from_millis(800), &mut quiet, &mut x).await;
     rst.set_low();
     let mut again = GnssTally { baud: best.baud, ..GnssTally::default() };
-    listen(&mut uart, Duration::from_millis(6000), &mut again, &mut x).await;
+    listen(&mut ring, Duration::from_millis(6000), &mut again, &mut x).await;
     let res = if quiet.frames_ok == 0 && again.frames_ok >= 3 {
         (Outcome::Pass, detail!("silent while PC6 high, {} sentences after release", again.frames_ok))
     } else if quiet.frames_ok > 0 {
         (
             Outcome::Fail,
-            detail!("module kept talking ({} sentences) with PC6 high: check Q2 and R37/R38 polarity", quiet.frames_ok),
+            detail!("module kept talking ({} sentences) with PC6 high: check Q2 and R37/R38", quiet.frames_ok),
         )
     } else {
         (Outcome::Fail, detail!("module did not recover after reset ({} sentences in 6 s)", again.frames_ok))
@@ -873,7 +1063,13 @@ fn print_summary(r: &Rep) {
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let hse_ok = probe_hse();
-    let p = embassy_stm32::init(clock_config(hse_ok));
+    let mut p = embassy_stm32::init(clock_config(hse_ok));
+    // With `--features attach-delay`, wait before starting so `probe-rs attach` after a flash done
+    // with another tool catches the whole log (the test programs in this directory do the same).
+    #[cfg(feature = "attach-delay")]
+    {
+        Timer::after_secs(6).await;
+    }
     info!("ANUFS telemetry board bring-up self-test");
     let mut report = Rep::new();
     system_checks(&mut report, hse_ok);
@@ -885,6 +1081,9 @@ async fn main(_spawner: Spawner) {
     let mut leds = led_test(&mut report, p.I2C3, p.PA8, p.PB4, p.PB5).await;
     imu_test(&mut report, p.SPI1, p.PA5, p.PA7, p.PA6, p.PA4, p.PC4, p.PC5).await;
 
+    // Transceiver pin checks need no bus; the pins are only borrowed, the controllers take them next.
+    can_pin_test(&mut report, "can1.pins", p.PB7.reborrow(), p.PB8.reborrow()).await;
+    can_pin_test(&mut report, "can2.pins", p.PB13.reborrow(), p.PB12.reborrow()).await;
     let (mut f1, mut rx1, mut tx1) = (p.FDCAN1, p.PB8, p.PB7);
     let (mut f2, mut rx2, mut tx2) = (p.FDCAN2, p.PB12, p.PB13);
     can_internal_test(&mut report, &mut f1, &mut rx1, &mut tx1, &mut f2, &mut rx2, &mut tx2).await;

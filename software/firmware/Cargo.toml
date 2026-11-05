@@ -36,6 +36,9 @@ tel-store = { path = "../crates/tel-store" }
 # it overwrites the first three blocks of any card it does not recognise, which
 # destroys the partition table of a card used for anything else.
 auto-prepare = []
+# bringup only: wait 6 s at start so `probe-rs attach` after a flash done with another tool
+# (see BENCH-NOTES.md) catches the whole log. OFF by default.
+attach-delay = []
 
 [profile.release]
 opt-level = 3

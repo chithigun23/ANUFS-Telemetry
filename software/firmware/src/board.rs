@@ -61,8 +61,10 @@ pub const FIX_INTERVAL_MS: u16 = 100;
 pub const GNSS_BAUD: u32 = 460_800;
 
 /// `$PQTMTAR` output rate: 1 = every fix. The rover (U13) sends its heading to
-/// the base (U10) over the UART2 link, and U10 is expected to report it on UART1
-/// to the MCU. Not yet confirmed on hardware.
+/// the base (U10) over the UART2 link, and U10 reports it on UART1 to the MCU.
+/// Confirmed on hardware (2026-11-03): the output is off after a module power
+/// cycle and `$PQTMCFGMSGRATE,W,PQTMTAR,1,1` turns it on (about 10 per second).
+/// The heading fields were still empty on that day (no heading solution yet).
 pub const TAR_RATE: u8 = 1;
 
 /// CAN1 (MoTeC network) bit rate. Unknown until the MoTeC configuration is
@@ -73,7 +75,11 @@ pub const CAN1_BITRATE: u32 = 1_000_000;
 /// Ellipse output configuration.
 pub const CAN2_BITRATE: u32 = 1_000_000;
 
-/// IMU output data rate recorded in the session header.
+/// Board IMU (ASM330, U3) output data rate recorded in the session header. This
+/// is the configured (nominal) rate: on the real board 832 samples took 1.88 s,
+/// a measured 441.7 Hz (6.2 percent above 416; the datasheet tolerance has not
+/// been checked). Nothing in the firmware depends on the exact rate; the IMU
+/// window averages by sample count.
 pub const IMU_ODR_HZ: u16 = 416;
 
 /// Firmware version string recorded in the session header (16 bytes, zero padded).

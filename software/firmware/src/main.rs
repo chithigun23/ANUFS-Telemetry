@@ -17,8 +17,10 @@
 //! get every record. The supervisor (`tel_core::supervisor`) decides when
 //! sessions open and when the watchdog may be fed.
 //!
-//! Status: compiled for the STM32H523 but never run on hardware. Run the
-//! `bringup` program first.
+//! Status: compiled for the STM32H523. This program as a whole has not been run
+//! on hardware; parts of it (board IMU, GNSS receive path, reset line, CAN
+//! transceivers) were exercised by the test programs in `src/bin` (see
+//! `README.md`). Run the `bringup` program first.
 
 #![no_std]
 #![no_main]
@@ -151,6 +153,8 @@ struct Stream {
     last_sample_us: u64,
     health: GnssHealth,
     frames_ok: u32,
+    /// Baud rate the GNSS UART is currently set to (it starts at `board::GNSS_BAUD`).
+    uart_baud: u32,
 }
 
 impl Stream {
@@ -164,6 +168,7 @@ impl Stream {
             last_sample_us: 0,
             health: GnssHealth::default(),
             frames_ok: 0,
+            uart_baud: board::GNSS_BAUD,
         })
     }
 
@@ -330,6 +335,43 @@ async fn run_configurator(
     }
 }
 
+/// Time to ignore the receiver after a baud rate change. Measured on the real board with the
+/// ring buffer on UART4: after `set_baudrate` away from 460800 and back, the first 2 s window
+/// held only about 44 percent of the normal bytes (3225 of 7320, and 3339 of 7385 on a repeat)
+/// and the next window, with nothing changed, was complete; a 1.5 s window straight after the
+/// change saw no sentences at all. Restarting the UART (`start_uart`, `set_config`) was not
+/// needed. So the first stretch after a change is unreliable and must never be judged.
+const BAUD_SETTLE: Duration = Duration::from_millis(1_500);
+
+/// Switch the GNSS UART to `baud`. True if the rate changed, in which case the caller must let
+/// the receiver settle (`BAUD_SETTLE`) before judging anything it hears.
+fn set_baud(ring: &mut RingBufferedUartRx<'static>, tx: &mut UartTx<'static, Async>, st: &mut Stream, baud: u32) -> bool {
+    if st.uart_baud == baud {
+        return false;
+    }
+    let _ = ring.set_baudrate(baud);
+    let _ = tx.set_baudrate(baud);
+    st.uart_baud = baud;
+    true
+}
+
+/// Read and decode for `span` without judging anything.
+async fn pump(ring: &mut RingBufferedUartRx<'static>, st: &mut Stream, beacon: &mut Beacon, span: Duration) {
+    let mut buf = [0_u8; 128];
+    let end = Instant::now() + span;
+    loop {
+        beacon.tick();
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        if let Ok(Ok(n)) = with_timeout((end - now).min(BEAT_SLICE), ring.read(&mut buf)).await {
+            st.feed(buf.get(..n).unwrap_or(&[]), now_us(), None);
+        }
+        st.publish_if_due();
+    }
+}
+
 /// Look for the baud rate the module is talking at.
 async fn find_baud(
     ring: &mut RingBufferedUartRx<'static>,
@@ -339,8 +381,12 @@ async fn find_baud(
 ) -> Option<u32> {
     let mut buf = [0_u8; 128];
     for baud in [board::GNSS_BAUD, 115_200, 9_600, 38_400] {
-        let _ = ring.set_baudrate(baud);
-        let _ = tx.set_baudrate(baud);
+        // The UART already runs at `GNSS_BAUD` the first time, so that common path has no change
+        // and no delay. After a change, skip the unreliable first stretch (`BAUD_SETTLE`) so a
+        // module that is present is not taken for absent.
+        if set_baud(ring, tx, st, baud) {
+            pump(ring, st, beacon, BAUD_SETTLE).await;
+        }
         let before = st.frames_ok;
         let end = Instant::now() + Duration::from_millis(1_200);
         while Instant::now() < end {
@@ -375,12 +421,14 @@ async fn configure_module(
         Ok(Outcome::AlreadyConfigured) => true,
         Ok(Outcome::Applied { new_baud }) => {
             info!("GNSS: settings written, restarting the module at {} baud", new_baud);
-            // Restart (assumed active high through Q2; unverified), then verify.
+            // Restart (PC6 is active high through Q2: the module is silent while it is high and
+            // talks again about 100 ms after release, confirmed on hardware), then verify.
             reset.set_high();
             Timer::after_millis(100).await;
             reset.set_low();
-            let _ = ring.set_baudrate(new_baud);
-            let _ = tx.set_baudrate(new_baud);
+            // The 3 s wait below is longer than `BAUD_SETTLE`, so it also covers the settle
+            // after this baud change: nothing is judged until it is over.
+            set_baud(ring, tx, st, new_baud);
             let end = Instant::now() + Duration::from_millis(3_000);
             let mut buf = [0_u8; 128];
             while Instant::now() < end {
@@ -506,6 +554,17 @@ async fn imu_task(
         if !ok {
             match imu.init(ImuConfig::default(), &mut Delay) {
                 Ok(()) => {
+                    // The first samples after switch-on are not valid: the first reads full scale on
+                    // every axis and the gyroscope takes about 25 ms to settle (seen on hardware with
+                    // `imu_capture`). Read and drop 60 ms of data so the window never sees them.
+                    let settle_end = Instant::now() + Duration::from_millis(60);
+                    while Instant::now() < settle_end {
+                        beacon.tick();
+                        if matches!(imu.status(), Ok(s) if s.accel_ready || s.gyro_ready) {
+                            let _ = imu.read_scaled();
+                        }
+                        Timer::after_micros(500).await;
+                    }
                     ok = true;
                     failures = 0;
                     send_event(Event::ImuOk { ok: true });
