@@ -11,7 +11,7 @@ Rust, `no_std`, bare-metal software for the STM32H523RCT7 on the ANUFS telemetry
 
 ## Status
 
-Every crate and tool in the table, except `firmware/`, is finished and tested on the PC, and the `no_std` crates build for the Cortex-M33 (`thumbv8m.main-none-eabihf`). `firmware/` holds two programs, the bring-up self-test and the logger, which build and link for the chip. **None of it has run on the board yet.** 332 tests pass; every logic crate is `no_std`, `forbid(unsafe_code)`, and clean under clippy with `unwrap`, `expect`, `panic`, indexing and unchecked arithmetic denied.
+Every crate and tool in the table, except `firmware/`, is finished and tested on the PC, and the `no_std` crates build for the Cortex-M33 (`thumbv8m.main-none-eabihf`). `firmware/` holds two programs, the bring-up self-test and the logger, which build and link for the chip. The logger has **never run as a whole on the board**; the bring-up self-test and small test programs have run on the first board and proved the IMU, GNSS receive path, CAN transceivers and clocks (`firmware/BENCH-NOTES.md`), but not the SD slots. 340 tests pass; every logic crate is `no_std`, `forbid(unsafe_code)`, and clean under clippy with `unwrap`, `expect`, `panic`, indexing and unchecked arithmetic denied.
 
 | Crate | What it does | Tests |
 |---|---|---|
@@ -67,7 +67,7 @@ cargo run -p dbc2table -- crates/tel-can-motec/config/motec.csv crates/tel-can-m
 | On-card format | **Raw 512 byte blocks, not FAT** | See below |
 | Cards | Both slots logged to at once (mirror) | Losing one card does not interrupt logging |
 | CAN | Both buses in restricted operation mode (acknowledge, never transmit), plus a raw frame lane | The Ellipse needs a listener to acknowledge it; the real MoTeC layouts are unknown, so raw frames let them be decoded later |
-| Card preparation | A card must be prepared with `tel-decode prepare` first; the `auto-prepare` cargo feature lets the board do it | Preparing overwrites the first blocks of the card, so it is never automatic |
+| Card preparation | The logger formats a card that has no log region, but only on the first mount after power-up and only if none of the first four blocks carries log data (`auto-prepare`, on by default). It never formats on a read error, a region of another size, or a card whose damaged header still has log blocks behind it. `tel-decode prepare` does the same from a PC; `--no-default-features` turns the automatic format off | Plug and play: fit two ordinary cards and flash. The cost is that any card fitted is taken over completely |
 
 ### Why raw blocks instead of FAT
 
@@ -115,7 +115,7 @@ Assemble in stages (`../hardware/ASSEMBLY.md`), then:
 
 1. Flash `bringup` (`firmware/README.md`). It checks the crystal, LED drivers, IMU, both CAN controllers, both GNSS modules and PPS, and both SD slots, and prints one line per check. Fix whatever it reports before going on.
 2. Look at the LED colour test and set `RED_BANK` in `firmware/src/board.rs` if red and green are swapped.
-3. Prepare two cards with `tel-decode prepare` (or build with `--features auto-prepare`).
+3. Fit two microSD cards. The logger prepares them itself (or prepare them with `tel-decode prepare`).
 4. Flash the logger. Watch the RTT log and the LEDs: cards mount, GNSS is configured, a fix arrives, sessions open.
 5. Bench test on a CAN bus, then on the car. Fill in `config/motec.csv` from the MoTeC configuration and regenerate the tables.
 6. Power-cycle test: cut power during logging, then read the card with `tel-decode` and check the log ends cleanly at a block boundary.

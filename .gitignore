@@ -8,3 +8,6 @@ kleplace.log
 *.inspect.ndjson
 __pycache__/
 *.pyc
+
+# built firmware images (flash-logger.ps1 writes these)
+software/firmware/*.hex

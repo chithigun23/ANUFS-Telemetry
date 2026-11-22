@@ -17,10 +17,15 @@
 //! get every record. The supervisor (`tel_core::supervisor`) decides when
 //! sessions open and when the watchdog may be fed.
 //!
-//! Status: compiled for the STM32H523. This program as a whole has not been run
-//! on hardware; parts of it (board IMU, GNSS receive path, reset line, CAN
-//! transceivers) were exercised by the test programs in `src/bin` (see
-//! `README.md`). Run the `bringup` program first.
+//! Plug and play: flash this, fit a microSD card in each slot, power up. A card with no log
+//! region is formatted for logging the first time it is seen (`auto-prepare`, on by default),
+//! the GNSS module is checked and `$PQTMTAR` switched on, and logging starts at the first fix
+//! (or after two minutes without one, with the samples flagged).
+//!
+//! Status: compiled for the STM32H523. This program as a whole has not been run on hardware.
+//! Parts of it (board IMU, GNSS receive path and reset line, the live `$PQTMTAR` write, CAN
+//! transceivers, LED drivers) were exercised by the test programs in `src/bin`. The SD cards,
+//! the card format and the session writer have not run on hardware at all (see `README.md`).
 
 #![no_std]
 #![no_main]
@@ -419,6 +424,11 @@ async fn configure_module(
     let Ok(mut c) = Configurator::new(target, baud) else { return false };
     match run_configurator(&mut c, ring, tx, st, beacon).await {
         Ok(Outcome::AlreadyConfigured) => true,
+        Ok(Outcome::RateChanged) => {
+            // The usual case after a power cycle: only `$PQTMTAR` was off, and it is on now.
+            info!("GNSS: $PQTMTAR output switched on");
+            true
+        }
         Ok(Outcome::Applied { new_baud }) => {
             info!("GNSS: settings written, restarting the module at {} baud", new_baud);
             // Restart (PC6 is active high through Q2: the module is silent while it is high and
@@ -440,7 +450,11 @@ async fn configure_module(
                 st.publish_if_due();
             }
             let Ok(mut verify) = Configurator::new(target, new_baud) else { return false };
-            matches!(run_configurator(&mut verify, ring, tx, st, beacon).await, Ok(Outcome::AlreadyConfigured))
+            // A message rate that did not survive the restart is switched on again here.
+            matches!(
+                run_configurator(&mut verify, ring, tx, st, beacon).await,
+                Ok(Outcome::AlreadyConfigured | Outcome::RateChanged)
+            )
         }
         Err(e) => {
             warn!("GNSS: configuration failed: {}", defmt::Debug2Format(&e));
@@ -486,25 +500,52 @@ async fn gnss_task(
         Some(b) => info!("GNSS: module found at {} baud", b),
         None => warn!("GNSS: no module output heard yet"),
     }
-    let mut started = false;
+    // `want_config` is raised by the supervisor once; the module is configured as soon as its
+    // baud rate is known and retried (bounded) after a failure, so a module that was slow to power
+    // up, or that needed a restart, still ends up with `$PQTMTAR` on.
+    const CONFIG_TRIES: u32 = 2;
+    let mut want_config = false;
+    let mut configured = false;
+    let mut failed_sent = false;
+    let mut tries = 0_u32;
     let mut buf = [0_u8; 128];
     loop {
         beacon.tick();
-        if !started && GNSS_START.signaled() {
-            started = true;
+        if GNSS_START.signaled() {
             GNSS_START.reset();
-            let ok = match baud {
-                Some(b) => configure_module(b, &mut ring, &mut utx, &mut reset, &mut st, &mut beacon).await,
-                None => false,
-            };
-            if ok {
-                baud = Some(board::GNSS_BAUD);
-                let mut h = st.health;
-                h.configured = true;
-                st.set_health(h);
-                info!("GNSS: configured for {} ms fixes", board::FIX_INTERVAL_MS);
-            } else {
+            want_config = true;
+            if baud.is_none() {
+                // Nothing to configure yet: let the supervisor carry on without waiting for us.
                 send_event(Event::GnssFailed);
+                failed_sent = true;
+            }
+        }
+        if want_config && !configured && tries < CONFIG_TRIES {
+            if let Some(b) = baud {
+                tries += 1;
+                if configure_module(b, &mut ring, &mut utx, &mut reset, &mut st, &mut beacon).await {
+                    baud = Some(board::GNSS_BAUD);
+                    let mut h = st.health;
+                    h.configured = true;
+                    st.set_health(h);
+                    configured = true;
+                    info!("GNSS: configured for {} ms fixes", board::FIX_INTERVAL_MS);
+                } else {
+                    // Tell the supervisor first: the restart and the baud search below take several
+                    // seconds and must not hold up the start of logging.
+                    if !failed_sent {
+                        send_event(Event::GnssFailed);
+                        failed_sent = true;
+                    }
+                    // The apply sequence powers the GNSS engine down before it changes anything, so a
+                    // failure part way through can leave the module silent. Restart it and find out how
+                    // it is talking now; the next pass retries the configuration.
+                    warn!("GNSS: restarting the module after a failed configuration (try {} of {})", tries, CONFIG_TRIES);
+                    reset.set_high();
+                    Timer::after_millis(100).await;
+                    reset.set_low();
+                    baud = find_baud(&mut ring, &mut utx, &mut st, &mut beacon).await;
+                }
             }
         }
         if baud.is_none() {
@@ -539,7 +580,8 @@ async fn imu_task(
 ) {
     let mut cfg = spi::Config::default();
     cfg.mode = spi::MODE_3;
-    cfg.frequency = mhz(8);
+    // 4 MHz is what the bench programs used; the sample rate needs far less.
+    cfg.frequency = mhz(4);
     let bus = spi::Spi::new_blocking(spi1, sck, mosi, miso, cfg);
     let cs = Output::new(cs, Level::High, Speed::VeryHigh);
     let Ok(dev) = ExclusiveDevice::new_no_delay(bus, cs);
@@ -782,29 +824,74 @@ async fn push_record<D: BlockDevice>(log: &mut CardLog<8>, dev: &mut D, rec: &sh
     true
 }
 
+/// Identity written into the header of a newly prepared card. It mixes the card's own serial
+/// number (SD1 only; SD2 passes 0), its size and the time since boot, so a card that is prepared
+/// again gets a different identity and blocks from its earlier use are not mistaken for new ones.
+/// The device unique id is not used: reading it faulted on the first board.
+#[cfg(feature = "auto-prepare")]
+fn new_card_id(seed: u32, total_blocks: u64, card: Card) -> u32 {
+    let mut h = 0x811C_9DC5_u32 ^ seed ^ card.number();
+    for b in now_us().to_le_bytes().iter().chain(total_blocks.to_le_bytes().iter()) {
+        h = (h ^ u32::from(*b)).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 /// What happens on one card from mount to fault. Returns when the card must be
 /// mounted again.
-async fn card_cycle<D: BlockDevice>(card: Card, dev: &mut D, total_blocks: u64, beacon: &mut Beacon) {
+async fn card_cycle<D: BlockDevice>(
+    card: Card,
+    dev: &mut D,
+    total_blocks: u64,
+    id_seed: u32,
+    first_mount: bool,
+    beacon: &mut Beacon,
+) {
     let geo = Geometry { start_lba: 0, blocks: u32::try_from(total_blocks).unwrap_or(u32::MAX) };
     #[allow(unused_mut)] // only mutated when the auto-prepare feature is on
     let mut mounted = recover(dev, geo).await;
+    // Plug and play: a card that has never held a log is taken over for logging. Only one case
+    // qualifies, and every doubt leaves the card alone:
+    // * the first mount after power-up (a card that lost its header while logging is suspect,
+    //   for example a fake-capacity card that wrapped a write onto block 0);
+    // * `recover` says `NotPrepared` (a read error, or a header of another size, is not that);
+    // * none of the first four blocks carries the log's magic. `NotPrepared` also covers a damaged
+    //   header, a wrong format version and a card a PC re-initialised, and all of those still have
+    //   hint or data blocks of ours behind them.
     #[cfg(feature = "auto-prepare")]
-    if mounted.is_err() {
-        // The card id comes from the device id, so each board numbers its cards the same way.
-        let uid = embassy_stm32::uid::uid();
-        let id = uid.iter().fold(0x811C_9DC5_u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193));
-        warn!("card {}: formatting a new log region (auto-prepare)", card.number());
-        if tel_store::prepare(dev, geo, id ^ card.number()).await.is_ok() {
-            mounted = recover(dev, geo).await;
+    if first_mount
+        && matches!(mounted, Err(tel_store::StoreError::Recovery(tel_logfmt::recovery::RecoveryError::NotPrepared)))
+    {
+        match tel_store::holds_log_blocks(dev, geo).await {
+            Ok(false) => {
+                warn!("card {}: no log region, formatting the whole card for logging (auto-prepare)", card.number());
+                match tel_store::prepare(dev, geo, new_card_id(id_seed, total_blocks, card)).await {
+                    Ok(()) => mounted = recover(dev, geo).await,
+                    Err(_) => {
+                        warn!("card {}: could not write the log header (write-protected or faulty card)", card.number());
+                    }
+                }
+            }
+            Ok(true) => warn!(
+                "card {}: its log header is damaged but log blocks are still on it, so it is NOT being formatted;                  prepare it with `tel-decode prepare` if you are sure",
+                card.number()
+            ),
+            Err(_) => warn!("card {}: could not read the first blocks, not formatting", card.number()),
         }
     }
+    #[cfg(not(feature = "auto-prepare"))]
+    let _ = (id_seed, first_mount);
     match mounted {
         Ok(r) => {
             info!("card {}: log region found, last session {}", card.number(), r.last_session);
             send_event(Event::CardMounted { card, ok: true });
         }
-        Err(_) => {
-            warn!("card {}: no prepared log region (run `tel-decode prepare`)", card.number());
+        Err(e) => {
+            warn!(
+                "card {}: no usable log region ({}); run `tel-decode prepare` or fit a blank card",
+                card.number(),
+                defmt::Debug2Format(&e)
+            );
             send_event(Event::CardMounted { card, ok: false });
             wait_mount(card, beacon).await;
             return;
@@ -834,12 +921,15 @@ async fn sd1_task(
     let mut bus = sdmmc::Sdmmc::new_4bit(sdmmc1, Irqs, clk, cmd, d0, d1, d2, d3, Default::default());
     let mut cmd_block = sdmmc::sd::CmdBlock::new();
     let mut beacon = Beacon::new(Task::Logger);
+    let mut first_mount = true;
     loop {
         match sdmmc::sd::StorageDevice::new_sd_card(&mut bus, &mut cmd_block, mhz(25)).await {
             Ok(dev) => {
                 let mut card = sd::Sd1::new(dev);
                 let blocks = card.size_blocks();
-                card_cycle(Card::Sd1, &mut card, blocks, &mut beacon).await;
+                let seed = card.serial();
+                card_cycle(Card::Sd1, &mut card, blocks, seed, first_mount, &mut beacon).await;
+                first_mount = false;
             }
             Err(_) => {
                 warn!("card 1: did not initialise");
@@ -868,7 +958,17 @@ async fn sd2_task(
     let Ok(dev) = ExclusiveDevice::new_no_delay(bus, cs);
     let mut card = sd::Sd2::new(dev, Delay);
     let mut beacon = Beacon::new(Task::Logger);
+    let mut first_mount = true;
     loop {
+        // Identification needs the slow clock and 74 clocks with chip select high. The first pass
+        // already has them; after a fault or a card swap the bus is still at the data rate.
+        card.with_spi(|d| {
+            let mut slow = spi::Config::default();
+            slow.mode = spi::MODE_0;
+            slow.frequency = khz(400);
+            let _ = d.bus_mut().set_config(&slow);
+            let _ = d.bus_mut().blocking_write(&[0xFF_u8; 10]);
+        });
         card.mark_uninit();
         match card.size_blocks() {
             Ok(blocks) => {
@@ -879,7 +979,8 @@ async fn sd2_task(
                 card.with_spi(|d| {
                     let _ = d.bus_mut().set_config(&fast);
                 });
-                card_cycle(Card::Sd2, &mut card, blocks, &mut beacon).await;
+                card_cycle(Card::Sd2, &mut card, blocks, 0, first_mount, &mut beacon).await;
+                first_mount = false;
             }
             Err(_) => {
                 warn!("card 2: did not initialise");

@@ -31,6 +31,12 @@ impl<'a, 'b> Sd1<'a, 'b> {
         use embassy_stm32::sdmmc::sd::Addressable;
         self.inner.card().size() / 512
     }
+
+    /// Product serial number from the card's CID register. Only used to give a freshly
+    /// prepared card its own identity.
+    pub fn serial(&self) -> u32 {
+        self.inner.card().cid.serial()
+    }
 }
 
 impl BlockDevice for Sd1<'_, '_> {

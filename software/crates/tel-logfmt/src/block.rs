@@ -140,6 +140,13 @@ pub fn encode_data(out: &mut Block, header: &DataHeader, payload: &[u8]) -> Resu
     Ok(())
 }
 
+/// True if the block starts with the magic of any block type of this format (region header,
+/// hint or data), whether or not the rest of it is intact. A card where this holds for any of
+/// its first blocks has held a log, so it must not be formatted without a person deciding.
+pub fn has_log_magic(buf: &Block) -> bool {
+    [MAGIC_DATA, MAGIC_REGION, MAGIC_HINT].iter().any(|m| buf.get(..4) == Some(m.as_slice()))
+}
+
 /// Parse and verify a data block.
 pub fn parse_data(buf: &Block) -> Result<DataBlock<'_>, BlockError> {
     check(buf, MAGIC_DATA)?;

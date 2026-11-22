@@ -7,10 +7,16 @@
 //! [`Configurator::on_message`] and call [`Configurator::on_timeout`] when the
 //! module does not answer in time.
 //!
-//! The apply order follows Quectel's protocol specification V1.5 (power the
+//! The full apply order follows Quectel's protocol specification V1.5 (power the
 //! GNSS system down, change the fix interval, save, power it up again) with the
-//! message-rate change issued while the module is running. This has not yet
+//! message-rate change issued while the module is running. That path has not
 //! been exercised against real hardware.
+//!
+//! The common case is simpler. On the real module the fix interval (10 Hz) and the
+//! baud rate (460800) already match the target, and only the `$PQTMTAR` rate is
+//! wrong because it is off after every power cycle. Then the plan is the single
+//! live write [`Outcome::RateChanged`], which was confirmed on the board: the module
+//! answers OK and starts sending `$PQTMTAR` at once, with no restart.
 
 use crate::cmd::{Command, EncodeError};
 use crate::msg::{Message, PqtmCommand, PqtmResult};
@@ -38,6 +44,9 @@ pub struct Target {
 pub enum Outcome {
     /// The module already matched the target; nothing was changed.
     AlreadyConfigured,
+    /// Only the `$PQTMTAR` output rate was wrong (it is off after every power cycle) and
+    /// it was switched on while the module kept running. No restart is needed.
+    RateChanged,
     /// Settings were written. Reset the module, reopen the UART at `new_baud`
     /// and run the configurator again to verify.
     Applied {
@@ -97,7 +106,12 @@ pub struct Configurator {
     idx: usize,
     sent: bool,
     attempts: u8,
+    /// The fix interval or the UART baud rate is wrong: the full apply sequence with a restart.
     mismatch: bool,
+    /// The `$PQTMTAR` rate is wrong.
+    tar_off: bool,
+    /// The plan only switches `$PQTMTAR` on, live.
+    live_only: bool,
 }
 
 impl Configurator {
@@ -129,6 +143,8 @@ impl Configurator {
             sent: false,
             attempts: 0,
             mismatch: current_baud != target.baud,
+            tar_off: false,
+            live_only: false,
         })
     }
 
@@ -148,6 +164,23 @@ impl Configurator {
             Phase::Apply => self.plan.get(self.idx).copied().flatten(),
             Phase::Finished(_) => None,
         }
+    }
+
+    /// Only the `$PQTMTAR` rate is wrong. Switching it on while the module runs is enough: no
+    /// power-down, no save and no restart (confirmed on the real module).
+    fn build_live_plan(&mut self) {
+        let mut steps: [Option<Command<'static>>; MAX_PLAN] = [None; MAX_PLAN];
+        if let Some(slot) = steps.first_mut() {
+            *slot = Some(Command::PqtmCfgMsgRateSet {
+                name: TAR_NAME,
+                rate: self.target.tar_rate,
+                version: TAR_VERSION,
+            });
+        }
+        self.plan = steps;
+        self.plan_len = 1;
+        self.idx = 0;
+        self.live_only = true;
     }
 
     fn build_plan(&mut self) {
@@ -258,11 +291,14 @@ impl Configurator {
             Phase::QueryTarRate => {
                 if let Message::Pqtm { result: PqtmResult::OkMsgRate { rate, version, .. }, .. } = msg {
                     if *rate != self.target.tar_rate || *version != TAR_VERSION {
-                        self.mismatch = true;
+                        self.tar_off = true;
                     }
                 }
                 if self.mismatch {
                     self.build_plan();
+                    self.phase = Phase::Apply;
+                } else if self.tar_off {
+                    self.build_live_plan();
                     self.phase = Phase::Apply;
                 } else {
                     self.phase = Phase::Finished(Ok(Outcome::AlreadyConfigured));
@@ -271,7 +307,12 @@ impl Configurator {
             Phase::Apply => {
                 self.idx = self.idx.saturating_add(1);
                 if self.idx >= self.plan_len {
-                    self.phase = Phase::Finished(Ok(Outcome::Applied { new_baud: self.target.baud }));
+                    let outcome = if self.live_only {
+                        Outcome::RateChanged
+                    } else {
+                        Outcome::Applied { new_baud: self.target.baud }
+                    };
+                    self.phase = Phase::Finished(Ok(outcome));
                 }
             }
             Phase::Finished(_) => {}
@@ -470,11 +511,127 @@ mod tests {
     }
 
     #[test]
-    fn tar_disabled_triggers_apply() {
+    fn tar_disabled_alone_is_switched_on_live() {
+        // The state of the real module after a power cycle: 10 Hz and 460800 baud already, TAR off.
         let mut sim = Sim { tar_rate: 0, baud: 460_800, ..Sim::defaults() };
         let mut c = Configurator::new(TARGET, 460_800).unwrap();
-        assert!(matches!(run(&mut c, &mut sim), Action::Done(Outcome::Applied { .. })));
+        assert_eq!(run(&mut c, &mut sim), Action::Done(Outcome::RateChanged));
         assert_eq!(sim.tar_rate, 1);
+        // Two queries and one write. No power-down, no save, no restart.
+        assert_eq!(
+            sim.log,
+            std::vec![
+                Command::Pair051,
+                Command::PqtmCfgMsgRateGet { name: "PQTMTAR", version: 1 },
+                Command::PqtmCfgMsgRateSet { name: "PQTMTAR", rate: 1, version: 1 },
+            ]
+        );
+        assert!(!sim.saved);
+        // The next boot-time check finds nothing to do once the rate is on.
+        sim.log.clear();
+        let mut c2 = Configurator::new(TARGET, 460_800).unwrap();
+        assert_eq!(run(&mut c2, &mut sim), Action::Done(Outcome::AlreadyConfigured));
+    }
+
+    #[test]
+    fn tar_disabled_with_wrong_interval_still_runs_the_full_plan() {
+        let mut sim = Sim { interval_ms: 1000, tar_rate: 0, baud: 460_800, ..Sim::defaults() };
+        let mut c = Configurator::new(TARGET, 460_800).unwrap();
+        assert_eq!(run(&mut c, &mut sim), Action::Done(Outcome::Applied { new_baud: 460_800 }));
+        assert_eq!(sim.tar_rate, 1);
+        assert_eq!(sim.interval_ms, 100);
+        assert!(sim.saved);
+    }
+
+    #[test]
+    fn live_rate_write_that_is_refused_fails_after_retries() {
+        let mut sim = Sim { tar_rate: 0, baud: 460_800, ..Sim::defaults() };
+        let mut c = Configurator::new(TARGET, 460_800).unwrap();
+        let mut sent = 0;
+        let result = loop {
+            match c.poll() {
+                Action::Send(cmd) => {
+                    sent += 1;
+                    if sent > 2 {
+                        sim.nack_next = 100;
+                    }
+                    for m in sim.respond(&cmd) {
+                        c.on_message(&m);
+                    }
+                }
+                Action::Wait => c.on_timeout(),
+                other => break other,
+            }
+        };
+        assert_eq!(result, Action::Failed(ConfigError::CommandFailed { step: 2 }));
+    }
+
+    #[test]
+    fn dropped_live_rate_write_succeeds_on_retry() {
+        let mut sim = Sim { tar_rate: 0, baud: 460_800, ..Sim::defaults() };
+        let mut c = Configurator::new(TARGET, 460_800).unwrap();
+        let mut sent = 0;
+        let result = loop {
+            match c.poll() {
+                Action::Send(cmd) => {
+                    sent += 1;
+                    if sent == 3 {
+                        sim.drop_next = 1; // the first live write goes unanswered
+                    }
+                    let replies = sim.respond(&cmd);
+                    if replies.is_empty() {
+                        c.on_timeout();
+                    }
+                    for m in replies {
+                        c.on_message(&m);
+                    }
+                }
+                Action::Wait => c.on_timeout(),
+                other => break other,
+            }
+        };
+        assert_eq!(result, Action::Done(Outcome::RateChanged));
+        assert_eq!(sim.tar_rate, 1);
+        let writes = sim.log.iter().filter(|c| matches!(c, Command::PqtmCfgMsgRateSet { .. })).count();
+        assert_eq!(writes, 2, "one dropped write and one that landed");
+        assert!(!sim.saved);
+    }
+
+    #[test]
+    fn tar_version_mismatch_alone_is_also_a_live_write() {
+        // Rate is right but the message version is not what the parser expects.
+        let mut c = Configurator::new(TARGET, 460_800).unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..50 {
+            match c.poll() {
+                Action::Send(cmd) => {
+                    sent.push(cmd);
+                    match cmd {
+                        Command::Pair051 => {
+                            c.on_message(&Message::PairAck { command_id: 51, result: 0 });
+                            c.on_message(&Message::FixRate { interval_ms: 100 });
+                        }
+                        Command::PqtmCfgMsgRateGet { .. } => c.on_message(&Message::Pqtm {
+                            command: PqtmCommand::CfgMsgRate,
+                            result: PqtmResult::OkMsgRate {
+                                name: MsgName::from_slice(b"PQTMTAR").unwrap(),
+                                rate: 1,
+                                version: 2,
+                            },
+                        }),
+                        _ => c.on_message(&Message::Pqtm { command: PqtmCommand::CfgMsgRate, result: PqtmResult::Ok }),
+                    }
+                }
+                Action::Wait => c.on_timeout(),
+                done => {
+                    assert_eq!(done, Action::Done(Outcome::RateChanged));
+                    assert_eq!(sent.len(), 3);
+                    assert!(matches!(sent[2], Command::PqtmCfgMsgRateSet { .. }));
+                    return;
+                }
+            }
+        }
+        panic!("configurator did not terminate");
     }
 
     #[test]

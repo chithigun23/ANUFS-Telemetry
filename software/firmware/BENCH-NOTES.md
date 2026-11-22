@@ -322,3 +322,7 @@ Flashed with the section 2 method (first attempt verified, 403 KB hex), probe-rs
   running, version 0xE2) but the PC saw no STM32 BOOTLOADER device and no unknown-device entry, with
   two different cables. The fault is on the board's D+/D- path (J6, U11 or the PA11/PA12 joints). Not
   yet probed. U11 was found flipped earlier (VBUS clamped to 0.6 V) and reworked; check its joints.
+
+### Update, later on 2026-11-05: LED I2C fixed
+The SDA net (SDA_LED) was shorted to 3.3 V. It was found by measuring TP2 against the right-hand pad of R25, which was still shorted with R25 lifted, so the bridge was in the U8/U9 area, not R25; it was cleared by reflowing and the short went away. R25 was lost on the way and refitted as 4.7k. (A suspicion that one driver was the wrong part came from reading the top markings: the TLC59108IPWR is marked Y59108 per TI's datasheet; the markings were not fully read.) The earlier idea of an open joint at U6 pin 56 could not have produced the symptom, because the MCU reads its own pad.
+Result: `led.bus` PASS, `led.i2c` PASS (0x40 and 0x41 answer), `led.verify` PASS. `led.eflag`: bank U8 (LED pin 1) 00000, bank U9 (LED pin 3) 11111. Whether all five set bits mean open LEDs on the U9 colour is unverified; the colours that lit still need checking by eye. The probe dropped (USB error) during the SD stage of that run, so the rest of that log is missing.

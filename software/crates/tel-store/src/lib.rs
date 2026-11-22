@@ -33,7 +33,7 @@
 #[cfg(test)]
 extern crate std;
 
-use tel_logfmt::block::{encode_region, Block, RegionHeader, BLOCK_SIZE, HEADER_LBA, HINT_LBA};
+use tel_logfmt::block::{encode_region, has_log_magic, Block, RegionHeader, BLOCK_SIZE, DATA_START, HEADER_LBA, HINT_LBA};
 use tel_logfmt::records::Kind;
 use tel_logfmt::recovery::{Geometry, ReadFailed, Recovered, Recovery, RecoveryError};
 use tel_logfmt::writer::{LogWriter, PushError, StartError, State, Stats, WriteKind};
@@ -80,6 +80,27 @@ pub async fn prepare<D: BlockDevice>(dev: &mut D, geo: Geometry, card_id: u32) -
         dev.write_block(lba, &header).await?;
     }
     Ok(())
+}
+
+/// True if any of the first blocks of the region (header, both hints and the first data block)
+/// carries the magic of this log format, intact or not.
+///
+/// [`recover`] reports `NotPrepared` for a bad magic, a bad checksum or a wrong version alike, so
+/// that result alone does not prove the card never held a log: a card that has overwritten its own
+/// header, or that a PC re-initialised, still has hint or data blocks of ours behind it. Check this
+/// before formatting a card automatically. A read error is returned as an error: if the blocks cannot
+/// be read, nothing is known.
+pub async fn holds_log_blocks<D: BlockDevice>(dev: &mut D, geo: Geometry) -> Result<bool, D::Error> {
+    let mut buf = [0_u8; BLOCK_SIZE];
+    for rel in 0..=DATA_START {
+        if let Some(lba) = geo.abs(rel) {
+            dev.read_block(lba, &mut buf).await?;
+            if has_log_magic(&buf) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Find where the previous run stopped.

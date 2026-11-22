@@ -20,7 +20,7 @@ use tel_logfmt::block::{parse_data, Block, BLOCK_SIZE, DATA_START};
 use tel_logfmt::records::{Kind, Records};
 use tel_logfmt::recovery::{Geometry, RecoveryError};
 use tel_logfmt::writer::{PushError, State};
-use tel_store::{prepare, recover, BlockDevice, CardLog, Service, StoreError};
+use tel_store::{holds_log_blocks, prepare, recover, BlockDevice, CardLog, Service, StoreError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DevError;
@@ -339,4 +339,63 @@ fn mirroring_continues_on_the_surviving_card() {
     assert!(!lb.is_faulted());
     assert_eq!(records(&b, 0xB, 1), pushed, "the surviving card has every record");
     assert!(records(&a, 0xA, 1).len() < pushed.len());
+}
+
+/// Write a short session so the card holds hint and data blocks.
+fn write_session(card: &mut SimCard, geo: Geometry) {
+    let rec = block_on(recover(card, geo)).unwrap();
+    let mut log: CardLog<4> = CardLog::open(geo, &rec).unwrap();
+    for i in 0..40_u32 {
+        let b = body(i);
+        while log.push(Kind::Event, &b) == Err(PushError::Overrun) {
+            block_on(log.service(card));
+        }
+    }
+    while log.close() == Err(PushError::Overrun) {
+        block_on(log.service(card));
+    }
+    block_on(log.service(card));
+}
+
+#[test]
+fn holds_log_blocks_is_false_for_a_card_that_never_held_a_log() {
+    let mut card = SimCard::new(0, 800);
+    let geo = card.geo();
+    assert_eq!(block_on(holds_log_blocks(&mut card, geo)), Ok(false));
+    // The same for a card with a partition table in its first block.
+    card.blocks[0] = [0_u8; BLOCK_SIZE];
+    card.blocks[0][510] = 0x55;
+    card.blocks[0][511] = 0xAA;
+    assert_eq!(block_on(holds_log_blocks(&mut card, geo)), Ok(false));
+}
+
+#[test]
+fn holds_log_blocks_sees_a_prepared_card() {
+    let mut card = SimCard::new(0, 800);
+    let geo = card.geo();
+    block_on(prepare(&mut card, geo, ID)).unwrap();
+    assert_eq!(block_on(holds_log_blocks(&mut card, geo)), Ok(true));
+}
+
+#[test]
+fn a_card_whose_header_was_overwritten_still_counts_as_holding_a_log() {
+    let mut card = SimCard::new(0, 800);
+    let geo = card.geo();
+    block_on(prepare(&mut card, geo, ID)).unwrap();
+    write_session(&mut card, geo);
+    // A PC offers to initialise the card, or a fake-capacity card wraps a write onto block 0.
+    card.blocks[0] = [0_u8; BLOCK_SIZE];
+    assert!(matches!(
+        block_on(recover(&mut card, geo)),
+        Err(StoreError::Recovery(RecoveryError::NotPrepared))
+    ));
+    assert_eq!(block_on(holds_log_blocks(&mut card, geo)), Ok(true));
+}
+
+#[test]
+fn holds_log_blocks_reports_a_read_error_instead_of_guessing() {
+    let mut card = SimCard::new(0, 800);
+    let geo = card.geo();
+    card.read_fail.insert(2);
+    assert_eq!(block_on(holds_log_blocks(&mut card, geo)), Err(DevError));
 }

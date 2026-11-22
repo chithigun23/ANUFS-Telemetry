@@ -32,9 +32,15 @@ tel-logfmt = { path = "../crates/tel-logfmt" }
 tel-store = { path = "../crates/tel-store" }
 
 [features]
-# Format a card that has no log region when it is inserted. OFF by default:
-# it overwrites the first three blocks of any card it does not recognise, which
-# destroys the partition table of a card used for anything else.
+# Plug and play: the logger formats a card that has no log region the first time it sees it, so
+# two ordinary microSD cards can be fitted and the board just works. ON by default.
+#
+# This takes over the whole card. It overwrites the first three blocks, which destroys the
+# partition table, so the card then shows as unformatted on a PC and any files on it are lost.
+# Only a card whose first block is not a log header is touched: a read error or a header of
+# another size is never formatted. To make the logger refuse unprepared cards (and require
+# `tel-decode prepare` on the PC instead), build with `--no-default-features`.
+default = ["auto-prepare"]
 auto-prepare = []
 # bringup only: wait 6 s at start so `probe-rs attach` after a flash done with another tool
 # (see BENCH-NOTES.md) catches the whole log. OFF by default.
