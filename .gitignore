@@ -11,3 +11,6 @@ __pycache__/
 
 # built firmware images (flash-logger.ps1 writes these)
 software/firmware/*.hex
+
+# results written by run-checks.py
+software/firmware/results/

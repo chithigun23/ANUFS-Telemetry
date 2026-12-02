@@ -1,0 +1,20 @@
+[package]
+name = "tel-bootloader"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+stm32-metapac = { version = "21.0.0", features = ["stm32h523rc"] }
+tel-boot = { path = "../crates/tel-boot" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Not part of the PC workspace: it targets the MCU.
+[workspace]

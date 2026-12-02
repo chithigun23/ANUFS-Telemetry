@@ -67,15 +67,29 @@ These come from the schematic, not from a working board, so a failure here may b
 
 ## The logger
 
-Plug and play: fit a microSD card in each slot **before** powering up, flash the logger, and it runs with no PC involved.
+Plug and play: fit a microSD card in each slot **before** powering up, flash, and it runs with no PC involved.
 
 ```
-flash-logger.cmd                              build and flash with STM32CubeProgrammer (what worked on the bench)
-cargo run --release                           build, flash and run through probe-rs (flashed the large image unreliably on the bench)
-cargo build --release --no-default-features   logger that refuses unprepared cards
+python flash.py                 test, build, flash boot loader + main logger + golden logger
+flash-logger.cmd                the same, double-clickable
+python flash.py --new-golden    also replace the golden image (only after a build has proven itself)
 ```
 
-`flash-logger.cmd` (a wrapper for `flash-logger.ps1`) builds the logger, converts it to a hex file with `arm-none-eabi-objcopy` from STM32CubeIDE, and flashes it with `STM32_Programmer_CLI`, retrying and alternating the SWD clock until the write verifies. The board must be powered from J1 or USB-C, with the probe on J12. It erases the whole chip first.
+**Do not use `cargo run` for the logger**: it writes the logger alone over the boot loader. The bench programs overwrite it too, so run `python flash.py` after using one. The board must be powered, with the probe on J12.
+
+### Boot loader and golden image
+
+| Flash | Size | What |
+|---|---|---|
+| `0x08000000` | 8K | Boot loader (`../boot`): checks both images, picks one, starts the watchdog. Never writes flash |
+| `0x08002000` | 144K | Main logger |
+| `0x08026000` | 104K | Golden logger: frozen copy (`golden/golden.bin`) with no LEDs, no second card, no GNSS writes or restarts, no buffered CAN, never formats a card |
+
+Each image ends in a length and CRC-32 footer. The golden image runs when the main one fails its check, or has been reset by a panic, fault or watchdog three times without staying up for 60 s. A power cycle or new main firmware clears that count. Golden logs name the firmware `tel-gold`, and their boot event has 256 added to the reset cause. The rules are in `../crates/tel-boot` (unit tested).
+
+Testing the fallback: `python flash.py --corrupt app`, `--corrupt golden`, `--crash-test`, `--hang-test`. All four were run on the board on 2026-12-02 and behaved as described. Reflash with plain `python flash.py` afterwards.
+
+Limits: a crash loop that starts after more than 60 s of running does not trigger the fallback; a power cycle gives a bad main image three more tries; the boot sector is not write protected.
 
 ### What a card needs
 
@@ -144,6 +158,21 @@ Known limits of this version:
 - No USB console yet.
 - CAN receive timestamps are taken when the frame is read, not from the controller's hardware timestamp.
 - A full card ends the session and is reported as a card fault.
+
+## Automatic checks (`run-checks.py`)
+
+Runs the parts of the board test procedure that a PC can judge and writes `results/latest.json`, which the tickable test page on the internal website loads (`/telemetryTest/`). Needs Python 3, the tools above and probe-rs. Run from this folder:
+
+```
+python run-checks.py dfu                        is the board seen in USB DFU mode?
+python run-checks.py bringup                    flash the self-test by ST-Link, read its report
+python run-checks.py logger --erase-cards       flash the logger (takes over both cards), watch it start
+python run-checks.py logger --no-flash          read the running logger, after a power cycle
+python run-checks.py sd --slot 1 --drive N      judge a card's log (administrator shell, read only)
+python run-checks.py sd --slot 2 --drive N      the second card also compares the two
+```
+
+A step it cannot decide from the evidence is left open. The log parsers and the card stage have been run on the PC (simulated log lines and card images); nothing has been run against the board or a real card.
 
 ## What is in `src/`
 

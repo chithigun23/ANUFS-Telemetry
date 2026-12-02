@@ -1,5 +1,7 @@
 <#
-Build the logger and flash it through the ST-Link with STM32CubeProgrammer.
+Flash through the ST-Link. For the logger this runs flash.py (tests, then boot loader, main and
+golden images). Other programs go through STM32CubeProgrammer and OVERWRITE the boot loader:
+run this again without -Bin afterwards.
 
 Run from anywhere:   powershell -ExecutionPolicy Bypass -File flash-logger.ps1
 Or double-click:     flash-logger.cmd
@@ -22,6 +24,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
+
+# The logger is never written on its own: that would erase the boot loader and the golden image.
+if ($Bin -eq "telemetry-firmware") {
+    $ErrorActionPreference = "Continue"
+    & python (Join-Path $PSScriptRoot "flash.py")
+    exit $LASTEXITCODE
+}
 
 # --- tools -------------------------------------------------------------------------------------
 $programmer = $env:STM32_PROGRAMMER_CLI

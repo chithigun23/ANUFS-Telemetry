@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-embassy-stm32 = { version = "0.6.0", features = ["stm32h523rc", "rt", "time-driver-tim12", "unstable-pac", "memory-x", "defmt", "exti"] }
+embassy-stm32 = { version = "0.6.0", features = ["stm32h523rc", "rt", "time-driver-tim12", "unstable-pac", "defmt", "exti"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt", "tick-hz-1_000_000"] }
 embassy-futures = "0.1.2"
@@ -30,6 +30,10 @@ embedded-hal = "1.0"
 embedded-sdmmc = "0.10"
 tel-logfmt = { path = "../crates/tel-logfmt" }
 tel-store = { path = "../crates/tel-store" }
+tel-boot = { path = "../crates/tel-boot" }
+
+[build-dependencies]
+tel-boot = { path = "../crates/tel-boot" }
 
 [features]
 # Plug and play: the logger formats a card that has no log region the first time it sees it, so
@@ -45,9 +49,17 @@ auto-prepare = []
 # bringup only: wait 6 s at start so `probe-rs attach` after a flash done with another tool
 # (see BENCH-NOTES.md) catches the whole log. OFF by default.
 attach-delay = []
+# The fallback logger kept in the golden slot: fewer moving parts. Build with
+# `--no-default-features` so it can never format a card. See `crates/tel-boot`.
+golden = []
+# Fault injection for testing the boot loader ONLY: the logger panics 20 s after start.
+crash-test = []
+# Fault injection: the high priority executor stops dead 20 s after start (watchdog test).
+hang-test = []
 
 [profile.release]
-opt-level = 3
+# "s" so that the logger and its golden fallback both fit in the 256 KB flash.
+opt-level = "s"
 lto = true
 codegen-units = 1
 debug = true

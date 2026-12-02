@@ -564,6 +564,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tel-boot"
+version = "0.1.0"
+dependencies = [
+ "tel-logfmt",
+]
+
+[[package]]
 name = "tel-can"
 version = "0.1.0"
 dependencies = [

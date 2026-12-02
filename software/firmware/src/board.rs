@@ -9,8 +9,10 @@ use tel_tlc59108::leds::Bank;
 /// this and rebuild.
 pub const RED_BANK: Bank = Bank::Pin1;
 
-/// Brightness used by the LED tests (0..=255). Kept modest.
-pub const LED_LEVEL: u8 = 80;
+/// PWM brightness of the status LEDs (0..=255), used by the logger and the LED tests. Low on
+/// purpose: full drive (about 10 mA per die) was uncomfortably bright on the bench. Raise it if
+/// the LEDs wash out in daylight on the car.
+pub const LED_LEVEL: u8 = 16;
 
 /// Try the 24 MHz crystal before the HAL commits to it, so a bad crystal gives a
 /// report instead of a hang.
@@ -83,4 +85,8 @@ pub const CAN2_BITRATE: u32 = 1_000_000;
 pub const IMU_ODR_HZ: u16 = 416;
 
 /// Firmware version string recorded in the session header (16 bytes, zero padded).
-pub const FIRMWARE: [u8; 16] = *b"tel-fw 0.1.0\0\0\0\0";
+#[cfg(not(feature = "golden"))]
+pub const FIRMWARE: [u8; 16] = *b"tel-fw 0.2.0\0\0\0\0";
+/// The fallback logger names itself, so a log shows when it took over.
+#[cfg(feature = "golden")]
+pub const FIRMWARE: [u8; 16] = *b"tel-gold 0.2.0\0\0";

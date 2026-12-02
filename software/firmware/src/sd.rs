@@ -11,9 +11,16 @@
 
 use embassy_stm32::sdmmc::sd::{Card, DataBlock, StorageDevice};
 use embassy_stm32::sdmmc::Error as SdmmcError;
+use embassy_time::{with_timeout, Duration};
 use embedded_sdmmc::{Block as SdBlock, BlockDevice as SdBlockDevice, BlockIdx, SdCard, SdCardError};
 use tel_logfmt::block::Block;
 use tel_store::BlockDevice;
+
+/// Longest one SD1 block transfer may take before it counts as failed.
+const IO_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Attempts per SD1 block. A passing error then costs a retry, not the session.
+const IO_TRIES: u32 = 3;
 
 /// Card in the SDMMC1 slot.
 pub struct Sd1<'a, 'b> {
@@ -45,15 +52,33 @@ impl BlockDevice for Sd1<'_, '_> {
     async fn read_block(&mut self, lba: u32, buf: &mut Block) -> Result<(), SdmmcError> {
         // The HAL needs a 4-byte aligned buffer for DMA, so stage through one.
         let mut staged = DataBlock::new();
-        self.inner.read_block(lba, &mut staged).await?;
-        buf.copy_from_slice(&staged[..]);
-        Ok(())
+        let mut last = SdmmcError::Timeout;
+        for _ in 0..IO_TRIES {
+            match with_timeout(IO_TIMEOUT, self.inner.read_block(lba, &mut staged)).await {
+                Ok(Ok(())) => {
+                    buf.copy_from_slice(&staged[..]);
+                    return Ok(());
+                }
+                Ok(Err(e)) => last = e,
+                Err(_) => last = SdmmcError::Timeout,
+            }
+        }
+        Err(last)
     }
 
     async fn write_block(&mut self, lba: u32, data: &Block) -> Result<(), SdmmcError> {
         let mut staged = DataBlock::new();
         staged.copy_from_slice(data);
-        self.inner.write_block(lba, &staged).await
+        let mut last = SdmmcError::Timeout;
+        for _ in 0..IO_TRIES {
+            // Dropping a timed-out transfer aborts it in the HAL.
+            match with_timeout(IO_TIMEOUT, self.inner.write_block(lba, &staged)).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = SdmmcError::Timeout,
+            }
+        }
+        Err(last)
     }
 }
 

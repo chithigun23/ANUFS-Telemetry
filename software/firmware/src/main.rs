@@ -4,14 +4,21 @@
 //! cards. All the decisions are made by the tested crates in `../crates`; this
 //! file connects them to the peripherals.
 //!
-//! Layout:
+//! Layout, highest priority first:
 //!
 //! * High priority executor (interrupt `UART5`): GNSS, PPS capture, IMU, both
-//!   CAN receivers, the SDMMC card, the supervisor, LEDs and watchdog. Hardware timers stamp the PPS edge, so
-//!   task latency does not affect the clock.
-//! * Thread executor (lowest priority): the blocking SPI-mode card only. A long
-//!   SD2 transfer can stall nothing but itself, so the supervisor and the
-//!   watchdog keep running.
+//!   CAN receivers, the supervisor and the watchdog. Hardware timers stamp the
+//!   PPS edge and CAN frames are buffered from interrupt, so neither depends on
+//!   task latency.
+//! * Middle executor (interrupt `USART6`): the SDMMC card. The HAL polls without
+//!   yielding while the card programs, so it must not share a level with the
+//!   sensors.
+//! * Thread executor: the SPI-mode card and the LEDs, both blocking.
+//!
+//! Failure handling: the watchdog runs from the start of `main`; a panic or hard
+//! fault resets at once; the reset cause is logged in each session's boot event;
+//! cards, IMU, GNSS module and LED drivers are retried for as long as the board
+//! runs.
 //!
 //! Records flow through one queue per card (`shared::CARD_RECS`); both cards
 //! get every record. The supervisor (`tel_core::supervisor`) decides when
@@ -19,13 +26,15 @@
 //!
 //! Plug and play: flash this, fit a microSD card in each slot, power up. A card with no log
 //! region is formatted for logging the first time it is seen (`auto-prepare`, on by default),
-//! the GNSS module is checked and `$PQTMTAR` switched on, and logging starts at the first fix
-//! (or after two minutes without one, with the samples flagged).
+//! the GNSS module is checked and `$PQTMTAR` switched on. Logging starts as soon as a card is
+//! ready; it does not wait for a fix (samples carry their own validity flags).
 //!
-//! Status: compiled for the STM32H523. This program as a whole has not been run on hardware.
-//! Parts of it (board IMU, GNSS receive path and reset line, the live `$PQTMTAR` write, CAN
-//! transceivers, LED drivers) were exercised by the test programs in `src/bin`. The SD cards,
-//! the card format and the session writer have not run on hardware at all (see `README.md`).
+//! Normally started by the boot loader (`../boot`), which falls back to the golden build of
+//! this program if the main one is corrupt or keeps crashing. The golden build (feature
+//! `golden`) leaves out the LEDs, the second card, all GNSS module writes and restarts, the
+//! buffered CAN receiver and card formatting.
+//!
+//! Status: see `BENCH-NOTES.md` for what has and has not run on hardware.
 
 #![no_std]
 #![no_main]
@@ -36,6 +45,7 @@ mod board;
 mod sd;
 mod shared;
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use defmt::{info, warn};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_futures::select::{select, Either};
@@ -59,7 +69,7 @@ use tel_core::fusion::{Context, Fusion};
 use tel_core::supervisor::{
     Action, Card, CardState, Config as SupConfig, Event, GnssHealth, LedColor, Supervisor, Task, LED_COUNT,
 };
-use tel_core::time::unix_ms;
+use tel_core::time::rmc_unix_ms;
 use tel_logfmt::records::{
     event, flags, CanFrame, CanRawBatch, Event as LogEvent, Kind, SessionInfo, SignalsBatch, SCHEMA_VERSION,
 };
@@ -71,7 +81,7 @@ use tel_store::{recover, BlockDevice, CardLog, Service};
 use tel_tlc59108::leds::{Color, ColorMap, StatusLeds};
 use {defmt_rtt as _, panic_probe as _};
 
-use shared::{card_index, publish, send_event, with, CardCmd, CARD_CMD, CARD_RECS, GNSS_START, SUP_EVENTS};
+use shared::{card_index, publish, send_event, with, CardCmd, CARD_CMD, CARD_RECS, GNSS_START, LEDS, SUP_EVENTS};
 
 bind_interrupts!(struct Irqs {
     EXTI4 => exti::InterruptHandler<interrupt::typelevel::EXTI4>;
@@ -87,13 +97,74 @@ bind_interrupts!(struct Irqs {
 });
 
 static EXECUTOR_HIGH: InterruptExecutor = InterruptExecutor::new();
+static EXECUTOR_MID: InterruptExecutor = InterruptExecutor::new();
 
-// The one `unsafe` in the program: the executor's interrupt hook, as the
-// embassy documentation prescribes.
+// The `unsafe` in this program is the executors' interrupt hooks, as the embassy
+// documentation prescribes, and the fault handler.
 #[allow(unsafe_code)]
 #[interrupt]
 unsafe fn UART5() {
     EXECUTOR_HIGH.on_interrupt();
+}
+
+#[allow(unsafe_code)]
+#[interrupt]
+unsafe fn USART6() {
+    EXECUTOR_MID.on_interrupt();
+}
+
+/// A panic ends in a hard fault. Reset straight away rather than sit until the
+/// watchdog expires; the next session records a software reset.
+#[allow(unsafe_code)]
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+/// This is the fallback build (see `crates/tel-boot`).
+const GOLDEN: bool = cfg!(feature = "golden");
+
+/// Staying up this long with every task alive proves the image good: the boot
+/// loader's crash count is cleared.
+const HEALTHY_AFTER_MS: u64 = 60_000;
+
+/// Why the MCU last reset, logged as the argument of each session's boot event:
+/// 1 independent watchdog, 2 window watchdog, 4 software (panic or fault),
+/// 8 power-on or brown-out, 16 reset pin; plus 256 when the golden image wrote it.
+static RESET_CAUSE: AtomicU32 = AtomicU32::new(0);
+
+fn read_reset_cause() -> u32 {
+    use embassy_stm32::pac::{PWR, RCC, TAMP};
+    // Open the backup registers shared with the boot loader.
+    RCC.apb3enr().modify(|w| w.set_rtcapben(true));
+    let _ = RCC.apb3enr().read();
+    PWR.dbpcr().modify(|w| w.set_dbp(true));
+    // The boot loader reads and clears the reset flags, and leaves the answer here.
+    let left = TAMP.bkpr(tel_boot::BKP_CAUSE).read();
+    let cause = if left & tel_boot::CAUSE_VALID != 0 {
+        TAMP.bkpr(tel_boot::BKP_CAUSE).write_value(0);
+        left & !tel_boot::CAUSE_VALID
+    } else {
+        // Running without the boot loader.
+        let rsr = RCC.rsr();
+        let s = rsr.read();
+        let cause = u32::from(s.iwdgrstf())
+            | (u32::from(s.wwdgrstf()) << 1)
+            | (u32::from(s.sftrstf()) << 2)
+            | (u32::from(s.borrstf()) << 3)
+            | (u32::from(s.pinrstf()) << 4);
+        rsr.modify(|w| w.set_rmvf(true));
+        cause
+    };
+    cause | if GOLDEN { 256 } else { 0 }
+}
+
+/// Tell the boot loader this image works. The golden image leaves the count
+/// alone, so that it stays in charge until a power cycle or new firmware.
+fn confirm_healthy() {
+    if !GOLDEN {
+        embassy_stm32::pac::TAMP.bkpr(tel_boot::BKP_STRIKES).write_value(0);
+    }
 }
 
 fn now_us() -> u64 {
@@ -160,6 +231,9 @@ struct Stream {
     frames_ok: u32,
     /// Baud rate the GNSS UART is currently set to (it starts at `board::GNSS_BAUD`).
     uart_baud: u32,
+    /// When the last good sentence, and the last `$PQTMTAR`, arrived.
+    last_frame: Instant,
+    last_tar: Instant,
 }
 
 impl Stream {
@@ -174,6 +248,8 @@ impl Stream {
             health: GnssHealth::default(),
             frames_ok: 0,
             uart_baud: board::GNSS_BAUD,
+            last_frame: Instant::now(),
+            last_tar: Instant::now(),
         })
     }
 
@@ -186,6 +262,7 @@ impl Stream {
             };
             let Some(Ok(msg)) = parsed else { continue };
             self.frames_ok = self.frames_ok.saturating_add(1);
+            self.last_frame = Instant::now();
             if let Some(c) = cfg.as_deref_mut() {
                 c.on_message(&msg);
             }
@@ -197,10 +274,8 @@ impl Stream {
         match msg {
             Message::Rmc(r) => {
                 // The time of this sentence names the pulse that just happened.
-                if let (Some(date), Some(time)) = (r.date, r.time) {
-                    if let Some(ms) = unix_ms(date, time) {
-                        with(|s| s.clock.on_time_message(ms, at_us));
-                    }
+                if let Some(ms) = rmc_unix_ms(&r) {
+                    with(|s| s.clock.on_time_message(ms, at_us));
                 }
                 self.fusion.on_rmc(r, at_us);
                 self.dirty = true;
@@ -210,6 +285,7 @@ impl Stream {
                 self.dirty = true;
             }
             Message::Tar(t) => {
+                self.last_tar = Instant::now();
                 self.fusion.on_tar(t, at_us);
                 self.dirty = true;
             }
@@ -504,6 +580,13 @@ async fn gnss_task(
     // baud rate is known and retried (bounded) after a failure, so a module that was slow to power
     // up, or that needed a restart, still ends up with `$PQTMTAR` on.
     const CONFIG_TRIES: u32 = 2;
+    // A module that goes quiet for this long is restarted, at most once per `RESET_SPACING`.
+    const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+    const RESET_SPACING: Duration = Duration::from_secs(30);
+    // `$PQTMTAR` is lost if the module alone restarts; ask for it again.
+    const TAR_LIMIT: Duration = Duration::from_secs(10);
+    let mut last_reset = Instant::now();
+    let mut last_tar_request = Instant::now();
     let mut want_config = false;
     let mut configured = false;
     let mut failed_sent = false;
@@ -511,7 +594,9 @@ async fn gnss_task(
     let mut buf = [0_u8; 128];
     loop {
         beacon.tick();
-        if GNSS_START.signaled() {
+        // The golden build only listens to the module: it is already saved at the right
+        // baud rate, and no write means nothing to get wrong.
+        if !GOLDEN && GNSS_START.signaled() {
             GNSS_START.reset();
             want_config = true;
             if baud.is_none() {
@@ -548,13 +633,35 @@ async fn gnss_task(
                 }
             }
         }
+        if !GOLDEN && st.last_frame.elapsed() >= SILENCE_LIMIT && last_reset.elapsed() >= RESET_SPACING {
+            warn!("GNSS: module silent, restarting it");
+            reset.set_high();
+            Timer::after_millis(100).await;
+            reset.set_low();
+            last_reset = Instant::now();
+            baud = None;
+            configured = false;
+            tries = 0;
+        }
         if baud.is_none() {
             // Keep looking; the module may simply have been slow to power up.
             baud = find_baud(&mut ring, &mut utx, &mut st, &mut beacon).await;
         }
+        if configured
+            && board::TAR_RATE > 0
+            && st.last_frame.elapsed() < Duration::from_secs(1)
+            && st.last_tar.elapsed() >= TAR_LIMIT
+            && last_tar_request.elapsed() >= TAR_LIMIT
+        {
+            warn!("GNSS: $PQTMTAR stopped, switching it on again");
+            let on = Command::PqtmCfgMsgRateSet { name: "PQTMTAR", rate: board::TAR_RATE, version: 1 };
+            send_command(&mut utx, on).await;
+            last_tar_request = Instant::now();
+        }
         match with_timeout(Duration::from_millis(15), ring.read(&mut buf)).await {
             Ok(Ok(n)) => st.feed(buf.get(..n).unwrap_or(&[]), now_us(), None),
-            Ok(Err(_)) => {}
+            // A receive error (noise, overrun): give the rest of the system a turn.
+            Ok(Err(_)) => Timer::after_millis(1).await,
             Err(_) => {
                 // Quiet for 15 ms: the burst of sentences for this epoch is complete.
                 if st.dirty {
@@ -590,6 +697,7 @@ async fn imu_task(
     let mut beacon = Beacon::new(Task::Imu);
     let mut ok = false;
     let mut failures = 0_u32;
+    let mut last_data = Instant::now();
     Timer::after_millis(u64::from(tel_asm330::TURN_ON_MS) + 5).await;
     loop {
         beacon.tick();
@@ -609,6 +717,7 @@ async fn imu_task(
                     }
                     ok = true;
                     failures = 0;
+                    last_data = Instant::now();
                     send_event(Event::ImuOk { ok: true });
                     info!("IMU: configured");
                 }
@@ -625,6 +734,7 @@ async fn imu_task(
             Ok(s) if s.accel_ready || s.gyro_ready => match imu.read_scaled() {
                 Ok(v) => {
                     failures = 0;
+                    last_data = Instant::now();
                     with(|sh| sh.imu.add(&v));
                 }
                 Err(_) => failures = failures.saturating_add(1),
@@ -632,7 +742,8 @@ async fn imu_task(
             Ok(_) => {}
             Err(_) => failures = failures.saturating_add(1),
         }
-        if failures >= 20 {
+        // Errors, or a part that answers but never has data.
+        if failures >= 20 || last_data.elapsed() >= Duration::from_millis(500) {
             ok = false;
             send_event(Event::ImuOk { ok: false });
             warn!("IMU: lost, reinitialising");
@@ -642,11 +753,40 @@ async fn imu_task(
 
 // ------------------------------------------------------------------ CAN
 
+/// Frames held per bus between the receive interrupt and the task.
+const CAN_RX_DEPTH: usize = 64;
+
+/// A CAN controller whose receive interrupt fills a queue.
+#[cfg(not(feature = "golden"))]
+type CanPort = can::BufferedCan<'static, 1, CAN_RX_DEPTH>;
+
+#[cfg(not(feature = "golden"))]
+fn buffer_can(
+    port: can::Can<'static>,
+    tx: &'static StaticCell<can::TxBuf<1>>,
+    rx: &'static StaticCell<can::RxBuf<CAN_RX_DEPTH>>,
+) -> CanPort {
+    port.buffered(tx.init(can::TxBuf::new()), rx.init(can::RxBuf::new()))
+}
+
+/// The golden build reads the controller directly.
+#[cfg(feature = "golden")]
+type CanPort = can::Can<'static>;
+
+#[cfg(feature = "golden")]
+fn buffer_can(
+    port: can::Can<'static>,
+    _tx: &'static StaticCell<can::TxBuf<1>>,
+    _rx: &'static StaticCell<can::RxBuf<CAN_RX_DEPTH>>,
+) -> CanPort {
+    port
+}
+
 /// Receives one bus, never transmits. The controller runs in restricted
 /// operation mode: it acknowledges valid frames (an Ellipse needs a listener
 /// to acknowledge it) but cannot send anything.
 #[embassy_executor::task(pool_size = 2)]
-async fn can_task(bus: u8, mut can: can::Can<'static>) {
+async fn can_task(bus: u8, mut can: CanPort) {
     let index = usize::from(bus.saturating_sub(1)).min(1);
     let mut batch = CanRawBatch::new(bus);
     let mut batch_started = Instant::now();
@@ -712,6 +852,9 @@ fn flush_batch(batch: &mut CanRawBatch) {
 
 // ------------------------------------------------------------------ cards
 
+/// Finished 512 byte blocks each card may have waiting.
+const LOG_DEPTH: usize = 16;
+
 /// Wait for a command while still reporting that the logger is alive.
 async fn wait_cmd(card: Card, beacon: &mut Beacon) -> CardCmd {
     let signal = &CARD_CMD[card_index(card)];
@@ -728,7 +871,7 @@ async fn wait_mount(card: Card, beacon: &mut Beacon) {
     while wait_cmd(card, beacon).await != CardCmd::Mount {}
 }
 
-fn push_event(log: &mut CardLog<8>, code: u16, arg: u32) {
+fn push_event(log: &mut CardLog<LOG_DEPTH>, code: u16, arg: u32) {
     let ev = LogEvent { t_us: now_us(), code, arg };
     let mut body = [0_u8; 32];
     if let Ok(n) = ev.encode(&mut body) {
@@ -754,7 +897,7 @@ async fn session<D: BlockDevice>(card: Card, dev: &mut D, geo: Geometry, beacon:
         Ok(r) => r,
         Err(_) => return,
     };
-    let Ok(mut log) = CardLog::<8>::open(geo, &rec) else { return };
+    let Ok(mut log) = CardLog::<LOG_DEPTH>::open(geo, &rec) else { return };
     // Anything queued before the session opened belongs to no session.
     while CARD_RECS[index].try_receive().is_ok() {}
     with(|s| {
@@ -778,7 +921,7 @@ async fn session<D: BlockDevice>(card: Card, dev: &mut D, geo: Geometry, beacon:
     if let Ok(n) = info.encode(&mut body) {
         let _ = log.push(Kind::SessionInfo, body.get(..n).unwrap_or(&[]));
     }
-    push_event(&mut log, event::BOOT, 0);
+    push_event(&mut log, event::BOOT, RESET_CAUSE.load(Ordering::Relaxed));
     info!("card {}: session {} open", card.number(), log.session());
 
     let mut last_flush = Instant::now();
@@ -787,6 +930,7 @@ async fn session<D: BlockDevice>(card: Card, dev: &mut D, geo: Geometry, beacon:
         let first = with_timeout(Duration::from_millis(200), CARD_RECS[index].receive()).await.ok();
         let mut next = first;
         while let Some(r) = next {
+            beacon.tick();
             if !push_record(&mut log, dev, &r).await {
                 return;
             }
@@ -805,7 +949,7 @@ async fn session<D: BlockDevice>(card: Card, dev: &mut D, geo: Geometry, beacon:
 
 /// Append a record, writing out blocks if the ring is full. False when the
 /// session can no longer continue.
-async fn push_record<D: BlockDevice>(log: &mut CardLog<8>, dev: &mut D, rec: &shared::Rec) -> bool {
+async fn push_record<D: BlockDevice>(log: &mut CardLog<LOG_DEPTH>, dev: &mut D, rec: &shared::Rec) -> bool {
     for _ in 0..2 {
         match log.push(rec.kind, rec.bytes()) {
             Ok(()) => return true,
@@ -881,10 +1025,12 @@ async fn card_cycle<D: BlockDevice>(
     }
     #[cfg(not(feature = "auto-prepare"))]
     let _ = (id_seed, first_mount);
+    // Drop any retry request that arrived while this attempt was running.
+    CARD_CMD[card_index(card)].reset();
     match mounted {
         Ok(r) => {
             info!("card {}: log region found, last session {}", card.number(), r.last_session);
-            send_event(Event::CardMounted { card, ok: true });
+            SUP_EVENTS.send(Event::CardMounted { card, ok: true }).await;
         }
         Err(e) => {
             warn!(
@@ -892,7 +1038,7 @@ async fn card_cycle<D: BlockDevice>(
                 card.number(),
                 defmt::Debug2Format(&e)
             );
-            send_event(Event::CardMounted { card, ok: false });
+            SUP_EVENTS.send(Event::CardMounted { card, ok: false }).await;
             wait_mount(card, beacon).await;
             return;
         }
@@ -902,7 +1048,7 @@ async fn card_cycle<D: BlockDevice>(
         CardCmd::Open => {
             run_session(card, dev, geo, beacon).await;
             warn!("card {}: session ended", card.number());
-            send_event(Event::WriteFailed { card });
+            SUP_EVENTS.send(Event::WriteFailed { card }).await;
             wait_mount(card, beacon).await;
         }
     }
@@ -923,17 +1069,18 @@ async fn sd1_task(
     let mut beacon = Beacon::new(Task::Logger);
     let mut first_mount = true;
     loop {
-        match sdmmc::sd::StorageDevice::new_sd_card(&mut bus, &mut cmd_block, mhz(25)).await {
-            Ok(dev) => {
+        let init = sdmmc::sd::StorageDevice::new_sd_card(&mut bus, &mut cmd_block, mhz(25));
+        match with_timeout(Duration::from_secs(2), init).await {
+            Ok(Ok(dev)) => {
                 let mut card = sd::Sd1::new(dev);
                 let blocks = card.size_blocks();
                 let seed = card.serial();
                 card_cycle(Card::Sd1, &mut card, blocks, seed, first_mount, &mut beacon).await;
                 first_mount = false;
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 warn!("card 1: did not initialise");
-                send_event(Event::CardMounted { card: Card::Sd1, ok: false });
+                SUP_EVENTS.send(Event::CardMounted { card: Card::Sd1, ok: false }).await;
                 wait_mount(Card::Sd1, &mut beacon).await;
             }
         }
@@ -984,20 +1131,14 @@ async fn sd2_task(
             }
             Err(_) => {
                 warn!("card 2: did not initialise");
-                send_event(Event::CardMounted { card: Card::Sd2, ok: false });
+                SUP_EVENTS.send(Event::CardMounted { card: Card::Sd2, ok: false }).await;
                 wait_mount(Card::Sd2, &mut beacon).await;
             }
         }
     }
 }
 
-// ------------------------------------------------------------------ supervisor, LEDs, watchdog
-
-struct Leds {
-    bus: i2c::I2c<'static, Blocking, i2c::Master>,
-    leds: StatusLeds,
-    _reset: Output<'static>,
-}
+// ------------------------------------------------------------------ LEDs
 
 fn to_color(c: LedColor) -> Color {
     match c {
@@ -1007,6 +1148,51 @@ fn to_color(c: LedColor) -> Color {
         LedColor::Amber => Color::Amber,
     }
 }
+
+/// Paints the status LEDs. The drivers are optional: a bus that does not answer
+/// is retried every few seconds and nothing else waits for it.
+#[embassy_executor::task]
+async fn led_task(mut bus: i2c::I2c<'static, Blocking, i2c::Master>, mut reset: Output<'static>) {
+    const RETRY: Duration = Duration::from_secs(5);
+    // Repaint now and then even without a change, in case a driver lost its settings.
+    const REFRESH: Duration = Duration::from_secs(2);
+    let mut status = StatusLeds::new(ColorMap { red: board::RED_BANK });
+    let mut colors = [LedColor::Off; LED_COUNT];
+    let mut warned = false;
+    loop {
+        reset.set_low();
+        Timer::after_millis(2).await;
+        reset.set_high();
+        Timer::after_millis(5).await;
+        if status.init(&mut bus, &mut Delay).is_err() {
+            if !warned {
+                warn!("LED drivers did not answer, retrying in the background");
+                warned = true;
+            }
+            Timer::after(RETRY).await;
+            continue;
+        }
+        loop {
+            for (i, c) in colors.iter().enumerate() {
+                let _ = status.set(i, to_color(*c), board::LED_LEVEL);
+            }
+            if status.flush(&mut bus).is_err() {
+                break;
+            }
+            match with_timeout(REFRESH, LEDS.wait()).await {
+                Ok(new) => colors = new,
+                Err(_) => {
+                    if status.init(&mut bus, &mut Delay).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        Timer::after(RETRY).await;
+    }
+}
+
+// ------------------------------------------------------------------ supervisor, watchdog
 
 fn apply_action(a: Action) {
     match a {
@@ -1023,16 +1209,28 @@ fn apply_action(a: Action) {
     }
 }
 
+/// Race timing: log from the moment a card is ready, never wait for GNSS, and keep
+/// retrying whatever is missing.
+fn supervisor_config() -> SupConfig {
+    SupConfig {
+        boot_wait_ms: 5_000,
+        setup_wait_ms: 0,
+        fix_wait_ms: 0,
+        fault_retry_ms: 2_000,
+        absent_retry_ms: 10_000,
+        ..SupConfig::default()
+    }
+}
+
 #[embassy_executor::task]
-async fn supervisor_task(mut leds: Option<Leds>, iwdg: Peri<'static, peripherals::IWDG>) {
-    let mut sup = Supervisor::new(SupConfig::default());
+async fn supervisor_task(mut wdg: IndependentWatchdog<'static, peripherals::IWDG>) {
+    let mut sup = Supervisor::new(supervisor_config());
     let mut beacon = Beacon::new(Task::Supervisor);
     let mut shown = [LedColor::Off; LED_COUNT];
-    let mut first_paint = true;
     let mut last_overruns = 0_u32;
-    let mut wdg = IndependentWatchdog::new(iwdg, 3_000_000);
-    wdg.unleash();
-    for a in sup.step(Event::Tick { now_ms: 0 }).iter() {
+    let mut confirmed = false;
+    wdg.pet();
+    for a in sup.step(Event::Tick { now_ms: now_ms() }).iter() {
         apply_action(a);
     }
     loop {
@@ -1071,23 +1269,28 @@ async fn supervisor_task(mut leds: Option<Leds>, iwdg: Peri<'static, peripherals
 
         if sup.should_kick_watchdog(now) {
             wdg.pet();
+            if !confirmed && now >= HEALTHY_AFTER_MS {
+                confirm_healthy();
+                confirmed = true;
+                info!("healthy for {} s", HEALTHY_AFTER_MS / 1000);
+            }
+        }
+        #[cfg(feature = "crash-test")]
+        if now >= 20_000 {
+            panic!("crash-test build: deliberate panic");
+        }
+        #[cfg(feature = "hang-test")]
+        if now >= 20_000 {
+            warn!("hang-test build: hanging on purpose");
+            loop {
+                cortex_m::asm::nop();
+            }
         }
 
         let colors = sup.leds(now);
-        if let Some(l) = leds.as_mut() {
-            if first_paint || colors != shown {
-                for (i, c) in colors.iter().enumerate() {
-                    let _ = l.leds.set(i, to_color(*c), board::LED_LEVEL);
-                }
-                if l.leds.flush(&mut l.bus).is_ok() {
-                    shown = colors;
-                    first_paint = false;
-                } else {
-                    // Bring the drivers back if they lost their settings.
-                    let _ = l.leds.init(&mut l.bus, &mut Delay);
-                    first_paint = true;
-                }
-            }
+        if colors != shown {
+            LEDS.signal(colors);
+            shown = colors;
         }
     }
 }
@@ -1098,54 +1301,66 @@ async fn supervisor_task(mut leds: Option<Leds>, iwdg: Peri<'static, peripherals
 async fn main(spawner: Spawner) {
     let hse_ok = board::probe_hse();
     let p = embassy_stm32::init(board::clock_config(hse_ok));
-    info!("telemetry logger starting (crystal {})", if hse_ok { "ok" } else { "FAILED, using internal oscillator" });
+    // The watchdog first, so that a hang anywhere in start-up also ends in a reset.
+    let mut wdg = IndependentWatchdog::new(p.IWDG, 3_000_000);
+    wdg.unleash();
+    let cause = read_reset_cause();
+    RESET_CAUSE.store(cause, Ordering::Relaxed);
+    info!(
+        "telemetry {} starting (crystal {}, reset cause {})",
+        if GOLDEN { "GOLDEN fallback logger" } else { "logger" },
+        if hse_ok { "ok" } else { "FAILED, using internal oscillator" },
+        cause
+    );
 
-    // Status LEDs. If the drivers are missing the logger still runs.
-    let reset = Output::new(p.PB5, Level::Low, Speed::Low);
-    Timer::after_millis(2).await;
-    let mut reset = reset;
-    reset.set_high();
-    Timer::after_millis(5).await;
+    // Status LEDs, painted by `led_task`.
+    let led_reset = Output::new(p.PB5, Level::Low, Speed::Low);
     let mut i2c_cfg = i2c::Config::default();
     i2c_cfg.frequency = khz(100);
-    let mut bus = i2c::I2c::new_blocking(p.I2C3, p.PA8, p.PB4, i2c_cfg);
-    let mut status = StatusLeds::new(ColorMap { red: board::RED_BANK });
-    let leds = match status.init(&mut bus, &mut Delay) {
-        Ok(()) => Some(Leds { bus, leds: status, _reset: reset }),
-        Err(_) => {
-            warn!("LED drivers did not answer");
-            core::mem::forget(reset);
-            None
-        }
-    };
+    // A stuck bus must not hold the CPU for the default second.
+    i2c_cfg.timeout = Duration::from_millis(20);
+    let led_bus = i2c::I2c::new_blocking(p.I2C3, p.PA8, p.PB4, i2c_cfg);
 
     // CAN: receive only. SIL (PA10) low keeps the CAN2 transceiver in normal mode
     // so it can acknowledge frames (polarity unverified).
     let sil = Output::new(p.PA10, Level::Low, Speed::Low);
     core::mem::forget(sil);
+    static TX1: StaticCell<can::TxBuf<1>> = StaticCell::new();
+    static RX1: StaticCell<can::RxBuf<CAN_RX_DEPTH>> = StaticCell::new();
+    static TX2: StaticCell<can::TxBuf<1>> = StaticCell::new();
+    static RX2: StaticCell<can::RxBuf<CAN_RX_DEPTH>> = StaticCell::new();
     let mut c1 = can::CanConfigurator::new(p.FDCAN1, p.PB8, p.PB7, Irqs);
     c1.set_bitrate(board::CAN1_BITRATE);
-    let can1 = c1.start(can::OperatingMode::RestrictedOperationMode);
+    let can1 = buffer_can(c1.start(can::OperatingMode::RestrictedOperationMode), &TX1, &RX1);
     let mut c2 = can::CanConfigurator::new(p.FDCAN2, p.PB12, p.PB13, Irqs);
     c2.set_bitrate(board::CAN2_BITRATE);
-    let can2 = c2.start(can::OperatingMode::RestrictedOperationMode);
+    let can2 = buffer_can(c2.start(can::OperatingMode::RestrictedOperationMode), &TX2, &RX2);
 
     // The card detect pins are not used: a mount attempt shows whether a card is there.
     let _ = Input::new(p.PC7, Pull::Up);
     let _ = Input::new(p.PB1, Pull::Up);
 
-    // High priority executor.
+    // High priority executor: sensors, supervisor, watchdog.
     interrupt::UART5.set_priority(Priority::P6);
     let high = EXECUTOR_HIGH.start(interrupt::UART5);
+    high.spawn(supervisor_task(wdg).unwrap());
     high.spawn(pps_task(p.TIM1, p.PA9).unwrap());
     high.spawn(gnss_task(p.UART4, p.PA1, p.PA0, p.GPDMA1_CH0, p.GPDMA1_CH1, p.PC6).unwrap());
     high.spawn(imu_task(p.SPI1, p.PA5, p.PA7, p.PA6, p.PA4, p.PC4, p.EXTI4).unwrap());
     high.spawn(can_task(1, can1).unwrap());
     high.spawn(can_task(2, can2).unwrap());
-    high.spawn(sd1_task(p.SDMMC1, p.PC12, p.PD2, p.PC8, p.PC9, p.PC10, p.PC11).unwrap());
 
-    high.spawn(supervisor_task(leds, p.IWDG).unwrap());
+    // Middle executor: the SDMMC card, below the sensors.
+    interrupt::USART6.set_priority(Priority::P10);
+    let mid = EXECUTOR_MID.start(interrupt::USART6);
+    mid.spawn(sd1_task(p.SDMMC1, p.PC12, p.PD2, p.PC8, p.PC9, p.PC10, p.PC11).unwrap());
 
-    // Thread mode: the blocking card, which may hold the CPU for tens of milliseconds.
-    spawner.spawn(sd2_task(p.SPI2, p.PB2, p.PB15, p.PB14, p.PB0).unwrap());
+    // Thread mode: the blocking card and the blocking LED bus. The golden build uses neither.
+    if GOLDEN {
+        let _ = SUP_EVENTS.try_send(Event::CardMounted { card: Card::Sd2, ok: false });
+        core::mem::forget((led_bus, led_reset));
+    } else {
+        spawner.spawn(sd2_task(p.SPI2, p.PB2, p.PB15, p.PB14, p.PB0).unwrap());
+        spawner.spawn(led_task(led_bus, led_reset).unwrap());
+    }
 }

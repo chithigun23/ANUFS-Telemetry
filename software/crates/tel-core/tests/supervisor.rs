@@ -462,3 +462,46 @@ proptest! {
         }
     }
 }
+
+/// The timing the race logger uses: never wait for GNSS, never wait long for a card.
+fn race() -> Config {
+    Config { boot_wait_ms: 5_000, setup_wait_ms: 0, fix_wait_ms: 0, absent_retry_ms: 10_000, ..Config::default() }
+}
+
+#[test]
+fn race_config_logs_as_soon_as_a_card_is_ready_without_gnss() {
+    let mut s = Supervisor::new(race());
+    tick(&mut s, 0);
+    s.step(Event::CardMounted { card: Card::Sd1, ok: true });
+    let a = s.step(Event::CardMounted { card: Card::Sd2, ok: false });
+    assert_eq!(s.phase(), Phase::Running);
+    assert!(a.contains(Action::StartGnssSetup), "the module is still configured");
+    assert!(a.contains(Action::OpenSession(Card::Sd1)));
+    assert!(s.no_fix_start());
+}
+
+#[test]
+fn a_card_that_never_reports_does_not_stop_the_other() {
+    let mut s = Supervisor::new(race());
+    tick(&mut s, 0);
+    s.step(Event::CardMounted { card: Card::Sd1, ok: true });
+    tick(&mut s, 4_999);
+    assert_eq!(s.phase(), Phase::Booting);
+    let a = tick(&mut s, 5_000);
+    assert_eq!(s.phase(), Phase::Running);
+    assert!(a.contains(Action::OpenSession(Card::Sd1)));
+    // It still joins if it turns up later.
+    let a = s.step(Event::CardMounted { card: Card::Sd2, ok: true });
+    assert!(a.contains(Action::OpenSession(Card::Sd2)));
+}
+
+#[test]
+fn an_empty_slot_is_retried_slowly_while_the_other_card_logs() {
+    let mut s = Supervisor::new(race());
+    tick(&mut s, 0);
+    s.step(Event::CardMounted { card: Card::Sd1, ok: true });
+    s.step(Event::CardMounted { card: Card::Sd2, ok: false });
+    assert!(!tick(&mut s, 9_999).contains(Action::RetryMount(Card::Sd2)));
+    assert!(tick(&mut s, 10_000).contains(Action::RetryMount(Card::Sd2)));
+    assert!(!tick(&mut s, 10_100).contains(Action::RetryMount(Card::Sd2)));
+}

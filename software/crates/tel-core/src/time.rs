@@ -1,7 +1,7 @@
 //! Time helpers: extending a hardware counter to 64 bits and converting UTC
 //! calendar fields to Unix milliseconds. Pure, checked integer arithmetic.
 
-use tel_nmea::{Date, UtcTime};
+use tel_nmea::{Date, Rmc, UtcTime};
 
 /// Extends a free-running hardware counter of `BITS` bits (at 1 MHz, so one
 /// count is one microsecond) to a monotonic 64-bit microsecond value.
@@ -106,6 +106,16 @@ pub fn unix_ms(date: Date, time: UtcTime) -> Option<i64> {
     secs.checked_mul(1000)?.checked_add(i64::from(time.millis))
 }
 
+/// The UTC time an RMC sentence vouches for, in Unix milliseconds. `None` when
+/// its status is not `A`: without a fix the module still sends a date and time,
+/// but a made-up one (seen on the board as 6 January, read as 2080).
+pub fn rmc_unix_ms(rmc: &Rmc) -> Option<i64> {
+    if !rmc.valid {
+        return None;
+    }
+    unix_ms(rmc.date?, rmc.time?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +156,22 @@ mod tests {
         assert_eq!(unix_ms(d(2024, 1, 0), t(0, 0, 0, 0)), None);
         assert!(unix_ms(d(2000, 2, 29), t(0, 0, 0, 0)).is_some()); // 400-year rule leap
         assert!(unix_ms(d(2024, 2, 29), t(0, 0, 0, 0)).is_some());
+    }
+
+    fn rmc(valid: bool, date: Option<Date>, time: Option<UtcTime>) -> Rmc {
+        Rmc { time, valid, lat_e9: None, lon_e9: None, sog_mm_s: None, cog_cdeg: None, date, mode: None }
+    }
+
+    #[test]
+    fn only_a_valid_rmc_gives_a_time() {
+        let time = Some(t(0, 8, 36, 683));
+        // What the module sends with no fix: a date and time, status V.
+        assert_eq!(rmc_unix_ms(&rmc(false, Some(d(2080, 1, 6)), time)), None);
+        let date = Some(d(2025, 10, 23));
+        assert_eq!(rmc_unix_ms(&rmc(false, date, time)), None);
+        assert_eq!(rmc_unix_ms(&rmc(true, date, Some(t(14, 25, 6, 250)))), Some(1_761_229_506_250));
+        assert_eq!(rmc_unix_ms(&rmc(true, None, time)), None);
+        assert_eq!(rmc_unix_ms(&rmc(true, date, None)), None);
     }
 
     #[test]

@@ -256,6 +256,16 @@ pub struct Config {
     pub boot_grace_ms: u64,
     /// Bit mask of tasks the watchdog depends on (`Task` bits).
     pub required_tasks: u8,
+    /// Stop waiting for a card to report its first mount result after this
+    /// long, so one hung slot cannot stop the other from logging.
+    /// `u64::MAX` waits for both.
+    pub boot_wait_ms: u64,
+    /// Start logging after this long even if the GNSS module is not configured
+    /// yet. `u64::MAX` waits for it to configure or fail; 0 never waits.
+    pub setup_wait_ms: u64,
+    /// Retry an empty or never-mounted slot this often while another card
+    /// works. `u64::MAX` leaves it alone.
+    pub absent_retry_ms: u64,
 }
 
 impl Default for Config {
@@ -267,6 +277,9 @@ impl Default for Config {
             heartbeat_deadline_ms: 500,
             boot_grace_ms: 5_000,
             required_tasks: Task::Gnss.bit() | Task::Imu.bit() | Task::Logger.bit() | Task::Supervisor.bit(),
+            boot_wait_ms: u64::MAX,
+            setup_wait_ms: u64::MAX,
+            absent_retry_ms: u64::MAX,
         }
     }
 }
@@ -297,6 +310,7 @@ pub struct Supervisor {
     session_open: [bool; 2],
     gnss: GnssHealth,
     gnss_failed: bool,
+    setup_since_ms: u64,
     wait_fix_since_ms: u64,
     no_fix_start: bool,
     last_retry_ms: [u64; 2],
@@ -319,6 +333,7 @@ impl Supervisor {
             session_open: [false; 2],
             gnss: GnssHealth { configured: false, fix: false, rtk_fixed: false, heading: false },
             gnss_failed: false,
+            setup_since_ms: 0,
             wait_fix_since_ms: 0,
             no_fix_start: false,
             last_retry_ms: [0; 2],
@@ -409,9 +424,11 @@ impl Supervisor {
             match self.phase {
                 Phase::Booting => {
                     let all_reported = self.mount_reported.iter().all(|r| *r);
-                    if all_reported {
+                    let waited = now_ms.saturating_sub(self.started_ms.unwrap_or(now_ms));
+                    if all_reported || waited >= self.cfg.boot_wait_ms {
                         self.phase = if self.ready_count() > 0 { Phase::GnssSetup } else { Phase::NoCards };
                         if self.phase == Phase::GnssSetup {
+                            self.setup_since_ms = now_ms;
                             out.push(Action::StartGnssSetup);
                         }
                     }
@@ -421,6 +438,7 @@ impl Supervisor {
                         // Cards returned: resume at the right phase.
                         self.phase = if self.gnss.configured { Phase::Running } else { Phase::GnssSetup };
                         if self.phase == Phase::GnssSetup {
+                            self.setup_since_ms = now_ms;
                             out.push(Action::StartGnssSetup);
                         } else {
                             self.wait_fix_since_ms = now_ms;
@@ -433,9 +451,10 @@ impl Supervisor {
                     } else if self.gnss.configured {
                         self.phase = Phase::WaitFix;
                         self.wait_fix_since_ms = now_ms;
-                    } else if self.gnss_failed {
-                        // The module could not be configured: log anyway rather than nothing.
-                        self.no_fix_start = true;
+                    } else if self.gnss_failed || now_ms.saturating_sub(self.setup_since_ms) >= self.cfg.setup_wait_ms {
+                        // The module could not be configured, or is taking too long: log anyway
+                        // rather than nothing.
+                        self.no_fix_start = !self.gnss.fix;
                         self.phase = Phase::Running;
                     }
                 }
@@ -478,8 +497,9 @@ impl Supervisor {
         match ev {
             Event::Tick { .. } => {
                 // Retry mounting. A card that is present but not mounted is retried in
-                // any phase after start-up; a faulted card less often; an empty slot only
-                // while no card works at all (in case card-detect is unreliable).
+                // any phase after start-up; a faulted card less often; an empty slot often
+                // while no card works at all, and every `absent_retry_ms` otherwise (it may
+                // have been slow to start, and card-detect is not used).
                 if self.phase != Phase::Booting {
                     for card in [Card::Sd1, Card::Sd2] {
                         let i = card.index();
@@ -489,7 +509,7 @@ impl Supervisor {
                             CardState::Faulted => self.cfg.fault_retry_ms,
                             CardState::Present => self.cfg.mount_retry_ms,
                             CardState::Absent if self.phase == Phase::NoCards => self.cfg.mount_retry_ms,
-                            CardState::Absent => continue,
+                            CardState::Absent => self.cfg.absent_retry_ms,
                         };
                         let last = self.last_retry_ms.get(i).copied().unwrap_or(0);
                         if now_ms.saturating_sub(last) >= interval {

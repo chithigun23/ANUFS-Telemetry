@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "tools/dbc2table", "tools/tel-decode"]
-exclude = ["firmware"]
+exclude = ["firmware", "boot"]
 # firmware/ targets the MCU and is built separately (see firmware/README.md)
 
 [workspace.package]

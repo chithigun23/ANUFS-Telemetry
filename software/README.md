@@ -41,7 +41,7 @@ cargo clippy --workspace --all-targets       lints
 cargo build -p tel-core --release --target thumbv8m.main-none-eabihf     any logic crate, for the MCU
 cd firmware && cargo build --release         both firmware programs (needs the thumbv8m.main-none-eabihf target)
 cd firmware && cargo run --release --bin bringup      flash the self-test through the probe and print the report
-cd firmware && cargo run --release                    flash the logger
+cd firmware && python flash.py                        test, build and flash boot loader, logger and golden logger
 cargo run -p tel-decode -- info card.img     report the sessions on a card image
 cargo run -p tel-decode -- samples card.img --session 1 -o drive.csv
 ```

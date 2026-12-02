@@ -1032,6 +1032,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tel-boot"
+version = "0.1.0"
+dependencies = [
+ "tel-logfmt",
+]
+
+[[package]]
 name = "tel-can"
 version = "0.1.0"
 
@@ -1109,6 +1116,7 @@ dependencies = [
  "panic-probe",
  "static_cell",
  "tel-asm330",
+ "tel-boot",
  "tel-can",
  "tel-can-motec",
  "tel-can-sbg",

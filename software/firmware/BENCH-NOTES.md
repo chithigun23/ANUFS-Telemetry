@@ -326,3 +326,155 @@ Flashed with the section 2 method (first attempt verified, 403 KB hex), probe-rs
 ### Update, later on 2026-11-05: LED I2C fixed
 The SDA net (SDA_LED) was shorted to 3.3 V. It was found by measuring TP2 against the right-hand pad of R25, which was still shorted with R25 lifted, so the bridge was in the U8/U9 area, not R25; it was cleared by reflowing and the short went away. R25 was lost on the way and refitted as 4.7k. (A suspicion that one driver was the wrong part came from reading the top markings: the TLC59108IPWR is marked Y59108 per TI's datasheet; the markings were not fully read.) The earlier idea of an open joint at U6 pin 56 could not have produced the symptom, because the MCU reads its own pad.
 Result: `led.bus` PASS, `led.i2c` PASS (0x40 and 0x41 answer), `led.verify` PASS. `led.eflag`: bank U8 (LED pin 1) 00000, bank U9 (LED pin 3) 11111. Whether all five set bits mean open LEDs on the U9 colour is unverified; the colours that lit still need checking by eye. The probe dropped (USB error) during the SD stage of that run, so the rest of that log is missing.
+
+## 10. Session 2026-12-02: self-test with 12 V, SD1 card fitted
+
+Probe: a standalone ST-Link V2 (0483:3748, FW V2J46S7) on J12, not the Discovery one. With it
+`probe-rs run` and `probe-rs download` worked first time at 950 kHz, and CubeProgrammer verified on
+the first attempt, so the flashing problems of section 2 did not recur.
+
+**Full `bringup` with a card in J3 only (J11 not soldered yet): 15 passed, 2 failed, 2 skipped.**
+- **SD1 passes for the first time:** init (29918 MB), block 0 read, 16 blocks written, verified and
+  restored (631 us per block). Card detect PC7 read 0 with the card in and 1 without, so for SD1
+  **0 means card present**.
+- `sd2.init` fails (CardNotFound): the slot is not soldered. Expected.
+- Crystal, board IMU (441.6 Hz), CAN pins and loopbacks, GNSS stream, transmit and reset all pass.
+- **`led.bus` fails again** (it passed after the 2026-11-05 repair).
+- **GNSS sees 0 satellites** (strongest 0 dB-Hz over a 45 s `gnss_test`), against 5 to 16 on
+  2026-11-03. Antenna connection or sky view not yet checked. No fix, so no PPS or clock check.
+
+**LED bus details** (temporary test, removed afterwards). SCL (PA8) rises at once. SDA (PB4),
+released open-drain with the pin registers confirmed, stays low. With the internal pull-up added it
+rises in about 4 us, but then neither 0x40 nor 0x41 answers. So SDA behaves as if it has no 4.7k
+pull-up and no connection to the drivers (inference). It also held a driven-high level against the
+internal pull-down, which a simple open does not explain. Check with a meter, board unpowered: U6
+pin 56 to the SDA end of R25 should beep; that end to TP2 should read about 4.7k.
+
+**Logger, first run of the program** (`--no-default-features`, so it cannot format a card; the card
+holds a filesystem and no log region). Ran 172 s with no watchdog reset: start-up with the crystal,
+carried on without LED drivers, IMU configured, GNSS module found at 460800 baud, SD1 read and
+refused ("no usable log region", retried once a second), SD2 absent handled. With no usable card
+the supervisor stays in `NoCards`, so **GNSS configuration, sessions and card writes were not
+exercised**. The default build would claim the whole card and needs a card that may be wiped.
+
+The board was left holding `bringup` (built with `attach-delay`).
+
+### 10.1 First logger runs with card writing, 2026-12-02
+Default build (`auto-prepare`), SD1 card only (Chithi agreed to erase it), no antennas fitted.
+- Run 1: card formatted ("no log region, formatting the whole card"), region found, GNSS configured
+  ($PQTMTAR switched on live), `session 1 open` about 121 s after start (no-fix timeout). Logged about
+  110 s with no session error and no watchdog reset.
+- Run 2 (restart through the probe, not a power cut): `log region found, last session 1`, no second
+  format, `session 2 open` after the same wait; about 70 s with no error.
+- **Not yet verified:** the card contents (not read back with `tel-decode`), a real power cut,
+  logging with a GNSS fix, SD2.
+- The board was left holding the logger. It writes to whatever card is in J3, and will format a card
+  that has no log region.
+
+### 10.2 Same day, antennas fitted (indoors, stationary)
+- **Real power cut:** the logger came back with `log region found, last session 2`, no reformat,
+  and opened session 3. No errors over the following four minutes.
+- **GNSS:** `gnss_test` saw 1 GPS satellite (19 to 23 dB-Hz), no fix, no PPS. Expected indoors.
+- **Heading config:** Quectel moving-base application note v1.1 says no configuration is needed
+  beyond enabling `$PQTMTAR`; the wiring matches its figure 1; antennas must be at least 0.2 m
+  apart (up to 5 m), same plane, base (J7, U10) at the rear and rover (J8, U13) at the front.
+- **Module link:** patch wire still fitted (assumed still on `CORRECTION`): 10 frames/s FB53 id
+  0x1D02 with payload length 16 (416 to 496 on 2026-11-03 with satellites). The base is sending,
+  with no observations in the frames, so heading cannot solve here. U13 to U10 (`HEADING`) still
+  never observed: move the wire there and rerun `gnss_sniff`. Queries to U10 return no extra reply
+  from U13.
+- **LEDs: the drivers answer at a very slow clock.** New `led_blind` (SDA push-pull, about 1 kHz):
+  U8 and U9 acknowledge every byte, and empty addresses 0x23 and 0x65 acknowledge none. At 50 kHz
+  neither answered. So the drivers are powered and alive and the SDA path is marginal (bad joint or
+  missing R25 pull-up; inference), not fully open. Meter checks above still apply.
+  Whether the LEDs visibly light has not been confirmed by eye.
+- The board was left running `led_blind`, **not the logger**. Reflash with `flash-logger.cmd`
+  (the card already has a log region, so it will not be reformatted).
+
+### 10.3 LEDs confirmed by eye
+With `led_blind` the LEDs light and both colours cycle (seen by Chithi). **One LED does not show
+green** (which one: not yet identified). Full drive was far too bright: `LED_LEVEL` in `board.rs`
+lowered from 80 to 16 (affects the logger and LED tests). `led_blind` now steps LED1 to LED5 one at
+a time on U8, then on U9, so the missing one can be picked out. Wiring: LEDn is channel n-1 on both
+chips; U8 pins 6,7,9,10,11 go to LED1..LED5 pin 1, U9 pins 6,7,9,10,11 to LED1..LED5 pin 3.
+Which driver is red (`RED_BANK`) is still to be read off the board.
+
+**The LED with no green is LED3** (channel 2: pin 9 of whichever driver is green, to LED3 pin 1 if
+that is U8 or pin 3 if U9). Not yet metered or reworked.
+
+### 10.4 SD1 card read back, 2026-12-02
+64 MiB image of the card (`results/card1.img`, taken on the PC), decoded with `tel-decode`.
+This closes the "card contents not verified" item in 10.1.
+- Log region 61272064 blocks from block 0, card id 0x48e33d4f. 2756 valid blocks, 0 damaged,
+  0 foreign, 0 read errors, 0 undecodable records.
+- Three sessions, all "not closed" (expected: nothing closes a session before power is lost):
+
+  | Session | Blocks | Samples | Time since start | Ended by |
+  |---|---|---|---|---|
+  | 1 | 438 | 1161 | 121.3 to 237.3 s | probe restart |
+  | 2 | 1644 | 4368 | 121.3 to 557.9 s | real power cut |
+  | 3 | 674 | 1791 | 121.3 to 300.3 s | flashing another program |
+
+- 10.00 samples/s in all three, largest gap 0.125 s, no overruns, no NMEA errors, one `boot` event
+  each.
+- Board IMU (ASM330, U3): accel mean about (-0.015, -0.013, 1.005) g in sessions 1 and 2 and
+  (-0.114, -0.021, 0.999) g in session 3 (board tilted about 6.5 degrees; probably moved while the
+  antennas went on). Gyro offset about (0.45, -1.21, -0.12) deg/s, 25.7 to 26.4 C, about 44.16 IMU
+  readings per sample.
+- No fix, heading, PPS lock or CAN frames in any session; position fields are empty.
+- **Bug:** with no fix every sample is stamped 2080-01-06 and still flagged `utc_valid`.
+  `src/main.rs` (`Message::Rmc`) feeds the RMC date and time to the clock without checking the
+  sentence's valid flag. The module's no-fix date is probably the GPS epoch, 6 January 1980, read as
+  2080 by the two-digit year (the raw sentence was not captured). Do not trust `utc` in these three
+  sessions.
+- **Fixed in code later the same day:** the clock now takes time only from an RMC with status `A`
+  (`tel_core::time::rmc_unix_ms`, with a unit test; PC tests pass and all firmware programs build).
+  With no fix, records will have `utc_valid=0` and an empty time.
+- Flashed over J12 (`probe-rs download --verify`) and run for 175 s: boots, board IMU configured,
+  GNSS module found, no panic. Card 1 did not initialise (retried once a second), so **no session
+  was written and the date fix is not yet confirmed on hardware.** The board holds this logger.
+- After the card was refitted and the board power cycled (probe attached without reset): `log region
+  found, last session 3`, no reformat, `session 4 open` about 114 s later, no errors up to 150 s.
+  Card 1 works again. **Still to check:** read session 4 back and confirm `utc_valid=0` with no fix.
+
+### 10.5 USB-C, 2026-12-02
+Chithi reports USB still does not work (which checks were tried, and what the PC showed, were not
+recorded). Parked at their request. Section 9 has the 2026-11-05 findings. Flash and debug through
+J12 in the meantime.
+
+### 10.6 Race hardening: boot loader and golden image, 2026-12-02
+Flash with `python flash.py` only (see README, "Boot loader and golden image"). **The board now
+holds the boot loader, the main logger (CRC dfbc69b6) and the golden logger (CRC 70052609).**
+
+Changes to the logger: logging starts as soon as a card is ready (no wait for a fix); LEDs moved
+to the lowest priority so their marginal bus cannot stall anything; SD1 on its own executor with
+retries and timeouts; empty or failed slots retried; silent GNSS or IMU restarted; larger queues;
+reset cause logged; faults reset at once.
+
+Results on the board (card in J3, probe on J12):
+
+| Test | Result |
+|---|---|
+| Normal image | Main starts, session opens, "healthy for 60 s", crash count 0 |
+| One bit flipped in main | Golden starts and logs (session 6) |
+| One bit flipped in golden | Main starts and logs |
+| Main panics at 20 s | Three tries, then golden (checked with watchdog reset, cause 273, and software reset, cause 276) |
+| Main hangs at 20 s | Watchdog, three tries, then golden (cause 273) |
+| Buffered CAN, internal loopback (`can_loop`) | Both controllers 1000/1000 single and 960/960 burst frames |
+| PC tests, clippy | Pass |
+
+**Not proven:** CAN from a real bus (bit rates are still 1 Mbit/s placeholders, CAN2 SIL polarity
+unverified); a cold power-on start of this image; a card read-back of these sessions; heading and
+RTK; SD2 (not soldered); the SD1 retry, GNSS restart, `$PQTMTAR` re-enable and IMU re-init paths
+(nothing faulted to exercise them); USB; `run-checks.py logger` and `flash-logger.cmd` after
+being pointed at `flash.py` (syntax checked only).
+
+**Limits:** a crash loop that starts after 60 s of running does not fall back; a power cycle gives
+a bad main image three more tries; the HAL's SD card init cannot be interrupted (only the watchdog
+ends it); boot sector not write protected. Each restart opens a new session on the card.
+
+**Before racing:**
+- [ ] Set the real CAN1 and CAN2 bit rates in `src/board.rs`, flash, and see both buses in a decoded log.
+- [ ] Power cycle the board once and confirm this image starts cold.
+- [ ] Read the card back after a run and check the data, not only that sessions open.
+- [ ] Do a run outdoors and confirm positions in the log (no logged GNSS fix yet).
