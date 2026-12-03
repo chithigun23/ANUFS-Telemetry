@@ -5,6 +5,7 @@
 //! sections are a few instructions long.
 
 use core::cell::RefCell;
+use core::sync::atomic::AtomicBool;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
@@ -13,7 +14,7 @@ use embassy_sync::signal::Signal;
 use tel_can_sbg::Latest as SbgLatest;
 use tel_core::clock::PpsClock;
 use tel_core::imu_window::ImuWindow;
-use tel_core::supervisor::{Card, Event, LedColor, LED_COUNT};
+use tel_core::supervisor::{Card, Event};
 use tel_logfmt::records::{Kind, MAX_BODY};
 
 /// One record waiting to be written.
@@ -60,8 +61,8 @@ pub static CARD_CMD: [Signal<CriticalSectionRawMutex, CardCmd>; 2] = [Signal::ne
 /// Events for the supervisor.
 pub static SUP_EVENTS: Channel<CriticalSectionRawMutex, Event, 64> = Channel::new();
 
-/// Newest LED colours, painted by a low priority task so a faulty I2C bus delays nothing else.
-pub static LEDS: Signal<CriticalSectionRawMutex, [LedColor; LED_COUNT]> = Signal::new();
+/// True while the GNSS module reports a position fix (shown on the lock LED).
+pub static GPS_LOCK: AtomicBool = AtomicBool::new(false);
 
 /// Raised when the supervisor wants the GNSS module configured.
 pub static GNSS_START: Signal<CriticalSectionRawMutex, ()> = Signal::new();

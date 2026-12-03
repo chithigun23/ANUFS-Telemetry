@@ -93,7 +93,16 @@ Limits: a crash loop that starts after more than 60 s of running does not trigge
 
 ### What a card needs
 
-Nothing. The logger takes over a card that has no log region the first time it sees it after power-up (`auto-prepare`, on by default) and writes its log header. **This claims the whole card: the first blocks, including the partition table, are overwritten, files on it are lost, and a PC will call it unformatted. Do not click Format.** Read it back with `tel-decode` (see `../README.md`).
+**To read the card on a PC without administrator rights** (recommended): format it FAT32 in Explorer, then
+
+```
+python make-card.py D:
+cargo run --release -p tel-decode -- info D:\TELEM.LOG       (from `software`, after a run)
+```
+
+This makes a 2 GiB `TELEM.LOG` (`--gb` up to 3.9). The logger writes inside that file and only ever reads the filesystem, so a power cut cannot damage it. The file must be in one piece, which `make-card.py` checks. When it is full, logging stops: copy the data off and run `make-card.py D: --replace`. If the file cannot be used, the card is left alone and its LED shows it unusable. Finding the file reads its whole FAT chain at each start, so a larger file starts a little later.
+
+**A card without that file** is used as raw blocks only if there is nothing to lose: it is blank, it is an empty FAT32 card, or it already holds this logger's raw log. **A card with other files, or a filesystem that cannot be inspected (exFAT, NTFS, FAT16), is left untouched and nothing is recorded** (the LED blinks). New cards over 32 GB usually come as exFAT: set them up with `make-card.py` first. A raw card is read back with `tel-decode` (see `../README.md`), which needs administrator rights on Windows.
 
 It only does this in one clear case: the card is mounted for the first time since power-up, the first block is not a log header, and none of blocks 0 to 3 carries log magic. It never formats on a read error (the card may hold a log that cannot be read at this moment), when the header describes a region of a different size, when a damaged header still has hint or data blocks behind it, or when a card is swapped while running. Those leave the slot unused and the LED off. **After swapping a card, reboot the logger** so the new card is looked at as a first mount. `tel-decode prepare` does the same job from a PC if you prefer to prepare cards yourself. Build with `--no-default-features` for a logger that never formats.
 
@@ -101,7 +110,9 @@ Insert both cards before power-up. A card put in later is not noticed while the 
 
 ### What you should see
 
-The five status LEDs, left to right (colours assume `RED_BANK` in `board.rs` is right, which is unverified):
+Only **LED2** is lit: red without a GNSS fix, green with one. **Solid means a session is being recorded; blinking means nothing is being written.** Dark means no power, or the golden logger. The other LEDs stay off. The drivers are written blind at about 1 kHz because of the poor SDA connection, and on the first board writes do not get through without the ST-Link attached, so the LED can be stale: do not rely on it until that joint is fixed.
+
+The table below is the five-colour scheme `tel-core` computes; the logger no longer shows it:
 
 | LED | Meaning |
 |---|---|
@@ -126,7 +137,7 @@ Task layout:
 
 | Executor | Tasks |
 |---|---|
-| High priority (interrupt `UART5`, below the peripheral interrupts) | PPS capture (TIM1), GNSS (UART4 with DMA ring buffer), IMU (SPI1, data-ready on PC4), CAN1, CAN2, SD1 (SDMMC1), supervisor with status LEDs and watchdog |
+| High priority (interrupt `UART5`, below the peripheral interrupts) | PPS capture (TIM1), GNSS (UART4 with DMA ring buffer), IMU (SPI1, data-ready on PC4), CAN1, CAN2, SD1 (SDMMC1), supervisor and watchdog |
 | Thread mode (lowest) | SD2 (SPI mode, blocking) |
 
 SD2's driver blocks the CPU during a transfer, which is why it sits below everything else: the UART ring buffer, the CAN FIFOs and the watchdog all keep being served while it waits.

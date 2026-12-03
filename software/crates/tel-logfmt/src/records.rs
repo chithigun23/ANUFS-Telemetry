@@ -239,7 +239,8 @@ pub mod flags {
 /// matching `flags` bit is clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sample {
-    /// Monotonic microseconds when the record was built.
+    /// Monotonic microseconds: when the fix was measured if `utc_unix_ms` is valid, otherwise
+    /// when its first sentence arrived (or when the record was built, if no fix is behind it).
     pub t_us: u64,
     /// UTC in Unix milliseconds (valid when `UTC_VALID`).
     pub utc_unix_ms: i64,

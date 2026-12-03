@@ -5,6 +5,7 @@
 //! double, a disk image). Hardware crates only have to implement the two
 //! block operations.
 //!
+//! * [`fat::find_log_file`] finds the region on an ordinary FAT32 card.
 //! * [`prepare`] formats a region (header plus blank hint blocks).
 //! * [`recover`] finds where the last run stopped.
 //! * [`CardLog`] owns a [`LogWriter`] and its [`CardLog::service`] loop writes
@@ -32,6 +33,8 @@
 
 #[cfg(test)]
 extern crate std;
+
+pub mod fat;
 
 use tel_logfmt::block::{encode_region, has_log_magic, Block, RegionHeader, BLOCK_SIZE, DATA_START, HEADER_LBA, HINT_LBA};
 use tel_logfmt::records::Kind;

@@ -2,6 +2,7 @@
 //!
 //! * [`time`]: counter extension and UTC conversion.
 //! * [`clock`]: PPS-disciplined UTC clock.
+//! * [`epoch`]: one record per GNSS fix, timed from the fix.
 //!
 //! `no_std`, no allocation, no `unsafe`.
 
@@ -24,6 +25,7 @@
 extern crate std;
 
 pub mod clock;
+pub mod epoch;
 pub mod fusion;
 pub mod imu_window;
 pub mod supervisor;

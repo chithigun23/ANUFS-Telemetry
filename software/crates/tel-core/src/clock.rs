@@ -178,6 +178,14 @@ impl PpsClock {
         self.quality(now_us) == Quality::Pps
     }
 
+    /// Monotonic time of the UTC instant `utc_unix_ms`: the inverse of
+    /// [`Self::utc_unix_ms_at`].
+    pub fn mono_us_at(&self, utc_unix_ms: i64) -> Option<u64> {
+        let r = self.reference?;
+        let delta_us = utc_unix_ms.checked_sub(r.utc_ms)?.checked_mul(1000)?;
+        r.mono_us.checked_add_signed(delta_us)
+    }
+
     /// UTC (Unix milliseconds) at monotonic time `mono_us`, extrapolating from
     /// the latest reference. `None` before any reference exists.
     pub fn utc_unix_ms_at(&self, mono_us: u64) -> Option<i64> {

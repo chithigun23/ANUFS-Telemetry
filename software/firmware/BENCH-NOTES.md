@@ -474,7 +474,119 @@ a bad main image three more tries; the HAL's SD card init cannot be interrupted 
 ends it); boot sector not write protected. Each restart opens a new session on the card.
 
 **Before racing:**
-- [ ] Set the real CAN1 and CAN2 bit rates in `src/board.rs`, flash, and see both buses in a decoded log.
-- [ ] Power cycle the board once and confirm this image starts cold.
-- [ ] Read the card back after a run and check the data, not only that sessions open.
-- [ ] Do a run outdoors and confirm positions in the log (no logged GNSS fix yet).
+- [ ] See both CAN buses in a decoded log. 1 Mbit/s on both is accepted as the assumption (Chithi, 2026-12-04); not checked on a real bus.
+- [x] Power cycle the board once and confirm this image starts cold (10.7).
+- [x] Read the card back after a run and check the data (10.7).
+- [x] Do a run outdoors and confirm positions in the log (10.17).
+
+### 10.7 Card read back, 2026-12-03
+`results/card2.img`, first 256 MiB of the card, taken as administrator.
+- 22 sessions, 12655 blocks, 0 damaged, 0 foreign, 0 read errors.
+- Sessions 4 to 6, 10, 20 to 22 exported: about 10 samples/s, largest gap 0.3 s (at start), no
+  card faults, overruns or NMEA errors, board IMU 1.005 g. No fix indoors, and no sample carries
+  a date or `utc_valid`, so the 2080 date fix is confirmed.
+- Sessions 7 to 18 match the crash and hang tests: three short sessions, then a golden one.
+- Sessions 21 and 22 booted from power-on (reset cause 24) with the main logger.
+- Session 22 has occasional 0.16 s sample intervals (no data lost; cause not looked at).
+
+### 10.8 Cards readable without administrator, 2026-12-03 (TELEM.LOG NOT yet run on the board)
+A FAT32 card with a `TELEM.LOG` file (`make-card.py`) is now logged to inside that file
+(`tel_store::fat`, read only on the filesystem). Raw cards work as before. PC tests (363) and
+clippy pass, both images build (app 136 KB of 144 KB; golden 94 KB of 104 KB, which now drops
+library and panic text from its debug output).
+Flashed with `python flash.py --new-golden` (app CRC b11191c8, golden CRC 8e25ef49). With a raw
+card in SD1: the main image logged sessions 24 to 28 and reached "healthy for 60 s"; with
+`--corrupt app` the new golden image took over (reset cause 276), opened session 27 and reached
+"healthy for 60 s". Normal image restored afterwards.
+**Still to do:** log into a `make-card.py` card with the main image and with `--corrupt app`, check
+the file on a PC, and time the extra start delay.
+
+### 10.9 GNSS lock light, 2026-12-03 (red and green both confirmed by eye)
+The logger now lights only LED2: red with no fix, green with a fix, at `LED_LEVEL` 16. It drives
+the TLC59108s blind at about 1 kHz, as `led_blind` did, because the drivers do not answer normal
+I2C. Seen red with no fix on the main image, so `RED_BANK` is right. Green seen with a fix the same day. The
+golden image leaves the LEDs alone.
+
+### 10.10 Satellites heard live, 2026-12-03
+Read from the GNSS receive buffer in RAM over SWD (`probe-rs read`, board kept running): 10
+satellites with signal (18 to 36 dB-Hz; GPS, GLONASS, BeiDou, QZSS), 0 used, no fix, no elevations
+yet. So the antenna path of the logging module receives; the signals are still weak for a fix.
+
+### 10.11 Antennas outdoors: first fix and first heading, 2026-12-03
+Live reads from RAM over SWD, board running. Fix quality 1 (standalone), 14 rising to 38
+satellites used, lock flag set. `$PQTMTAR` reported a heading for the first time, quality 5 (RTK
+float, never 4): accuracy figure fell from about 59 deg to 1.3 deg over about 7 minutes, reported
+baseline settled near 1.5 m, heading about 292 to 296 deg. **Not checked** against the real
+antenna spacing or direction. Early values (baseline 0.6 to 3.5 m, pitch up to 83 deg) were wrong
+while marked valid, so filter logged heading on `heading_quality` and `acc_heading`.
+Race images reflashed afterwards (app CRC b11191c8, golden 8e25ef49, same as 10.8); session 31
+reached "healthy for 60 s" and had a fix again.
+Later check after the reflash: still float, reported baseline drifting 0.98 to 0.50 m and heading
+317 to 338 deg over 2 minutes with about 39 satellites. Heading is output but NOT usable yet.
+Chithi: for these readings the antennas were about 20 cm apart, in a temporary spot and not fixed
+down. The reported 0.5 to 3.5 m baseline is therefore wrong. Retest heading once they are mounted.
+
+### 10.12 Heading with antennas 60 cm apart, 2026-12-03
+About 6.5 minutes of live reads, 36 to 41 satellites used, position fix held. `$PQTMTAR` stayed
+quality 5 (float) throughout; reported baseline 0.33 to 3.96 m against 0.60 m actual, ending near
+1.15 m; pitch -65 to +35 deg; heading wandered between 106 and 279 deg. **Heading does not work.**
+
+### 10.13 Card read back after the race images, 2026-12-03
+`results/card3.img` (first 256 MiB). 31 sessions, 21461 blocks, 0 damaged, 0 read errors. Sessions
+23 to 31 (main and golden): no card faults or overruns, largest gap 0.3 s, board IMU about 1.005 g,
+no CAN frames (nothing connected). Session 31 ran 1104 s with a fix (36 to 42 satellites,
+stationary scatter 95 % within 2.6 m).
+
+Found:
+- **Heading did reach fixed** (corrects 10.11 and 10.12): quality 4 for 198 s of session 31 while
+  the antennas sat about 20 cm apart: baseline median 0.254 m (5 to 95 %: 0.242 to 0.280), heading
+  238 to 253 deg (5 to 95 %). It took about 6 minutes to fix and ended when the antennas were moved
+  to 60 cm; no fix again in the remaining 9 minutes of the session.
+- **Rows are not one per GNSS fix.** A row is written after 15 ms of quiet on the link and stamped
+  with that time. Session 31: 10471 rows for 10979 fix intervals, 11 % of spacings over 150 ms, 231
+  pairs under 50 ms apart; about 6 % of positions have no row of their own. Not fixed.
+- UTC steps once shortly after start or first fix (2.1 s in session 29, 0.56 s in session 31), then
+  drifts about 20 ms in 18 minutes.
+
+### 10.14 Cold start, LED light, TELEM.LOG on the board, 2026-12-03
+- A power-on boot (reset cause 24) runs the main image normally: crystal ok, GNSS configured,
+  healthy for 60 s, "card 1: logging into TELEM.LOG (2048 MB)", session 2 open. The card has not
+  been read back yet, and golden has not been tried on it.
+- Chithi: after a cold start without the ST-Link LED2 stays dark; once lit with the ST-Link on it
+  stays lit after unplugging. TP1 and TP2 read correctly. So 5 V is present without the probe and
+  the firmware runs; inference: LED writes only get through with the probe attached (known marginal
+  SDA joint). The drivers hold their last state, so a lit LED2 can be stale. Do not rely on it.
+- Code review (Opus, read only) done before the final push; findings not yet acted on.
+
+### 10.15 Review fixes and one row per fix, 2026-12-03
+New main image (CRC 565fc44f): rows grouped by the sentence time field (`tel_core::epoch`) and
+timed from the pulse when locked; UTC only when locked; a card with other files is not touched;
+CAN1 in bus monitoring mode; LED2 blinks when nothing is recording. PC tests and clippy pass.
+- `$PQTMTAR` does not carry the GGA time while the rover has no GNSS time (it counts from the
+  rover's start), so it is matched by time when possible, else by order.
+- Golden NOT rebuilt (CRC 8e25ef49): it has the previous row timing and acknowledges on CAN1.
+- On the board with the `TELEM.LOG` card: main logged session 3; with `--corrupt app` golden
+  logged session 4; main restored, session 5, healthy for 60 s.
+**Not proven:** rows on real data with a fix (needs a 20 minute outdoor run, then check one row per
+fix, no pairs under 50 ms, UTC steps of 100 ms), reading `TELEM.LOG` back on the PC, the blinking
+light, a refused card.
+
+### 10.16 TELEM.LOG read back and indoor row check, 2026-12-03
+`D:\TELEM.LOG` read without administrator: sessions 1 to 5, 3621 blocks, 0 damaged. Indoors, no
+fix. New main image: session 5, 2380 rows in 238 s (10.00/s), spacing 77 to 123 ms after the first
+10 s, no pairs; session 3, 803 rows, one 199 ms gap and one 13 ms pair near 14 s. No card faults
+or overruns; golden (session 4) logged too. Still unproven with a fix: pulse timing, UTC,
+position and heading grouping.
+
+### 10.17 Outdoor stationary run with the new image, 2026-12-03
+Session 6 read from a card copy: power-on boot (cause 24), 1606 s, 16036 rows, 0 damaged blocks,
+no card faults, overruns or NMEA errors. First fix at 38 s, UTC and pulse lock at 42 s, then fix to
+the end with up to 38 satellites.
+
+| Check | Result |
+|---|---|
+| Rows while pulse locked | 100 ms apart, no pairs; 21 single missing rows of 15620 (two bursts, near 13.6 and 19.1 min, cause unknown) |
+| UTC | steps of 100 ms (200 ms at the 21 gaps), never backwards |
+| Position (uncorrected, stationary) | median 3 m, worst 11 m from the median |
+| Heading | float only for the first 13 min, then mostly fixed. Fixed baseline wandered 0.27 to 0.45 m and heading about +/-10 deg: do not trust without checking against the real antenna spacing |
+| IMU per row | covers the time between row writes, not exactly 100 ms: about 1 row a second spans 170 ms or more, 59 rows have no IMU values (the samples are in a neighbouring row) |

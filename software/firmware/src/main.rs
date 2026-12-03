@@ -13,7 +13,7 @@
 //! * Middle executor (interrupt `USART6`): the SDMMC card. The HAL polls without
 //!   yielding while the card programs, so it must not share a level with the
 //!   sensors.
-//! * Thread executor: the SPI-mode card and the LEDs, both blocking.
+//! * Thread executor: the SPI-mode card (blocking) and the GNSS lock LED.
 //!
 //! Failure handling: the watchdog runs from the start of `main`; a panic or hard
 //! fault resets at once; the reset cause is logged in each session's boot event;
@@ -24,15 +24,16 @@
 //! get every record. The supervisor (`tel_core::supervisor`) decides when
 //! sessions open and when the watchdog may be fed.
 //!
-//! Plug and play: flash this, fit a microSD card in each slot, power up. A card with no log
-//! region is formatted for logging the first time it is seen (`auto-prepare`, on by default),
-//! the GNSS module is checked and `$PQTMTAR` switched on. Logging starts as soon as a card is
+//! Plug and play: flash this, fit a microSD card in each slot, power up. A FAT32 card holding
+//! a `TELEM.LOG` file (see `make-card.py`) is logged to inside that file and stays readable on a
+//! PC. Any other card with no log region is formatted for logging the first time it is seen
+//! (`auto-prepare`, on by default). The GNSS module is checked and `$PQTMTAR` switched on. Logging starts as soon as a card is
 //! ready; it does not wait for a fix (samples carry their own validity flags).
 //!
 //! Normally started by the boot loader (`../boot`), which falls back to the golden build of
 //! this program if the main one is corrupt or keeps crashing. The golden build (feature
 //! `golden`) leaves out the LEDs, the second card, all GNSS module writes and restarts, the
-//! buffered CAN receiver and card formatting.
+//! buffered CAN receiver and card formatting (it may still start a log inside `TELEM.LOG`).
 //!
 //! Status: see `BENCH-NOTES.md` for what has and has not run on hardware.
 
@@ -50,24 +51,25 @@ use defmt::{info, warn};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_futures::select::{select, Either};
 use embassy_stm32::exti::ExtiInput;
-use embassy_stm32::gpio::{Input, Level, Output, Pull, Speed};
+use embassy_stm32::gpio::{Flex, Input, Level, Output, Pull, Speed};
 use embassy_stm32::interrupt::{InterruptExt, Priority};
-use embassy_stm32::mode::{Async, Blocking};
+use embassy_stm32::mode::Async;
 use embassy_stm32::time::{khz, mhz};
 use embassy_stm32::timer::input_capture::{CapturePin, InputCapture};
 use embassy_stm32::timer::low_level::CountingMode;
 use embassy_stm32::timer::Channel;
 use embassy_stm32::usart::{RingBufferedUartRx, UartTx};
 use embassy_stm32::wdg::IndependentWatchdog;
-use embassy_stm32::{bind_interrupts, can, exti, i2c, interrupt, peripherals, sdmmc, spi, timer, usart, Peri};
+use embassy_stm32::{bind_interrupts, can, exti, interrupt, peripherals, sdmmc, spi, timer, usart, Peri};
 use embassy_time::{with_timeout, Delay, Duration, Instant, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use static_cell::StaticCell;
 use tel_asm330::{Asm330, Config as ImuConfig};
 use tel_can_sbg::{SbgKeys, CATALOG as SBG_CATALOG};
+use tel_core::epoch::{stamp_epoch, stamp_now, Epoch, Epochs, Stamp};
 use tel_core::fusion::{Context, Fusion};
 use tel_core::supervisor::{
-    Action, Card, CardState, Config as SupConfig, Event, GnssHealth, LedColor, Supervisor, Task, LED_COUNT,
+    Action, Card, CardState, Config as SupConfig, Event, GnssHealth, Supervisor, Task,
 };
 use tel_core::time::rmc_unix_ms;
 use tel_logfmt::records::{
@@ -77,11 +79,13 @@ use tel_logfmt::recovery::Geometry;
 use tel_logfmt::writer::PushError;
 use tel_nmea::config::{Action as CfgAction, Configurator, Target};
 use tel_nmea::{parse, Command, LineAssembler, Message};
+use tel_store::fat::LogFile;
+use tel_logfmt::block::Block;
 use tel_store::{recover, BlockDevice, CardLog, Service};
-use tel_tlc59108::leds::{Color, ColorMap, StatusLeds};
+use tel_tlc59108::leds::Bank;
 use {defmt_rtt as _, panic_probe as _};
 
-use shared::{card_index, publish, send_event, with, CardCmd, CARD_CMD, CARD_RECS, GNSS_START, LEDS, SUP_EVENTS};
+use shared::{card_index, publish, send_event, with, CardCmd, CARD_CMD, CARD_RECS, GNSS_START, GPS_LOCK, SUP_EVENTS};
 
 bind_interrupts!(struct Irqs {
     EXTI4 => exti::InterruptHandler<interrupt::typelevel::EXTI4>;
@@ -223,10 +227,12 @@ async fn pps_task(tim1: Peri<'static, peripherals::TIM1>, pa9: Peri<'static, per
 /// periodic sample.
 struct Stream {
     asm: LineAssembler,
-    fusion: Fusion,
+    epochs: Epochs,
     keys: SbgKeys,
-    dirty: bool,
+    /// When the last record, and the last record made from a fix, were written.
     last_sample_us: u64,
+    last_fix_us: u64,
+    last_t_us: u64,
     health: GnssHealth,
     frames_ok: u32,
     /// Baud rate the GNSS UART is currently set to (it starts at `board::GNSS_BAUD`).
@@ -241,10 +247,11 @@ impl Stream {
         let keys = SbgKeys::resolve(&SBG_CATALOG).ok()?;
         Some(Self {
             asm: LineAssembler::new(),
-            fusion: Fusion::new(board::FIX_INTERVAL_MS),
+            epochs: Epochs::new(),
             keys,
-            dirty: false,
             last_sample_us: 0,
+            last_fix_us: 0,
+            last_t_us: 0,
             health: GnssHealth::default(),
             frames_ok: 0,
             uart_baud: board::GNSS_BAUD,
@@ -267,6 +274,7 @@ impl Stream {
                 c.on_message(&msg);
             }
             self.handle(msg, at_us);
+            self.emit_ready(at_us);
         }
     }
 
@@ -277,34 +285,68 @@ impl Stream {
                 if let Some(ms) = rmc_unix_ms(&r) {
                     with(|s| s.clock.on_time_message(ms, at_us));
                 }
-                self.fusion.on_rmc(r, at_us);
-                self.dirty = true;
+                if let Some(done) = self.epochs.on_rmc(r, at_us) {
+                    self.publish_epoch(done);
+                }
             }
             Message::Gga(g) => {
-                self.fusion.on_gga(g, at_us);
-                self.dirty = true;
+                if let Some(done) = self.epochs.on_gga(g, at_us) {
+                    self.publish_epoch(done);
+                }
             }
             Message::Tar(t) => {
                 self.last_tar = Instant::now();
-                self.fusion.on_tar(t, at_us);
-                self.dirty = true;
+                self.epochs.on_tar(t, at_us);
             }
             _ => {}
         }
     }
 
-    /// Keep the log carrying IMU and CAN data at 5 Hz even when no GNSS data is arriving.
-    fn publish_if_due(&mut self) {
-        let t = now_us();
-        if t.saturating_sub(self.last_sample_us) >= 200_000 {
-            self.publish_sample(t);
+    /// Write the records whose fix is complete, or has waited long enough.
+    fn emit_ready(&mut self, now: u64) {
+        while let Some(done) = self.epochs.pop_ready(now) {
+            self.publish_epoch(done);
         }
     }
 
+    /// Called from every loop that reads the module: writes finished fixes, and keeps the log
+    /// carrying IMU and CAN data at 5 Hz when no fixes are arriving.
+    fn publish_if_due(&mut self) {
+        let t = now_us();
+        self.emit_ready(t);
+        if t.saturating_sub(self.last_fix_us) >= 400_000 && t.saturating_sub(self.last_sample_us) >= 200_000 {
+            let stamp = with(|s| stamp_now(&s.clock, t));
+            self.publish_sample(stamp, None);
+        }
+    }
+
+    /// One record for one fix.
+    fn publish_epoch(&mut self, epoch: Epoch) {
+        let stamp = with(|s| stamp_epoch(&epoch, &s.clock, now_us()));
+        self.publish_sample(stamp, Some(epoch));
+        self.last_fix_us = self.last_sample_us;
+    }
+
     /// Build one sample and queue it, together with the newest SBG signals.
-    fn publish_sample(&mut self, at_us: u64) {
-        self.dirty = false;
-        self.last_sample_us = at_us;
+    fn publish_sample(&mut self, stamp: Stamp, epoch: Option<Epoch>) {
+        let now = now_us();
+        self.last_sample_us = now;
+        // Rows stay in time order even across the moment the clock locks.
+        let at_us = stamp.t_us.max(self.last_t_us.saturating_add(1));
+        self.last_t_us = at_us;
+        // A fusion of its own per record, so nothing is carried over from another fix.
+        let mut fusion = Fusion::new(board::FIX_INTERVAL_MS);
+        if let Some(e) = epoch {
+            if let Some(r) = e.rmc {
+                fusion.on_rmc(r, at_us);
+            }
+            if let Some(g) = e.gga {
+                fusion.on_gga(g, at_us);
+            }
+            if let Some(t) = e.tar {
+                fusion.on_tar(t, at_us);
+            }
+        }
         let nmea_errors = self.asm.stats().checksum_errors;
         let ctx = with(|s| {
             let mut f = s.ext_flags;
@@ -314,12 +356,13 @@ impl Stream {
             if s.can_alive.get(1).copied().unwrap_or(false) {
                 f |= flags::CAN2_ALIVE;
             }
-            if s.clock.is_locked(at_us) {
+            if s.clock.is_locked(now) {
                 f |= flags::PPS_LOCKED;
             }
             Context {
                 now_us: at_us,
-                utc_unix_ms: s.clock.utc_unix_ms_at(at_us),
+                // Only a clock locked to the pulse vouches for the time.
+                utc_unix_ms: stamp.utc_ms,
                 imu: s.imu.take(),
                 flags: f,
                 nmea_errors,
@@ -328,13 +371,13 @@ impl Stream {
                 can2_frames: s.can_frames.get(1).copied().unwrap_or(0),
             }
         });
-        let sample = self.fusion.build(&ctx);
+        let sample = fusion.build(&ctx);
         let mut body = [0_u8; 255];
         if let Ok(n) = sample.encode(&mut body) {
             publish(Kind::Sample, body.get(..n).unwrap_or(&[]));
         }
 
-        let mut batch = SignalsBatch::new(2, at_us);
+        let mut batch = SignalsBatch::new(2, now);
         with(|s| {
             for id in self.keys.all() {
                 if let Some(v) = s.sbg.get(id) {
@@ -361,6 +404,7 @@ impl Stream {
     fn set_health(&mut self, health: GnssHealth) {
         if health != self.health {
             self.health = health;
+            GPS_LOCK.store(health.fix, Ordering::Relaxed);
             send_event(Event::Gnss(health));
         }
     }
@@ -662,12 +706,8 @@ async fn gnss_task(
             Ok(Ok(n)) => st.feed(buf.get(..n).unwrap_or(&[]), now_us(), None),
             // A receive error (noise, overrun): give the rest of the system a turn.
             Ok(Err(_)) => Timer::after_millis(1).await,
-            Err(_) => {
-                // Quiet for 15 ms: the burst of sentences for this epoch is complete.
-                if st.dirty {
-                    st.publish_sample(now_us());
-                }
-            }
+            // Nothing for 15 ms: fall through to write any fix that is due.
+            Err(_) => {}
         }
         st.publish_if_due();
     }
@@ -782,9 +822,9 @@ fn buffer_can(
     port
 }
 
-/// Receives one bus, never transmits. The controller runs in restricted
-/// operation mode: it acknowledges valid frames (an Ellipse needs a listener
-/// to acknowledge it) but cannot send anything.
+/// Receives one bus, never transmits. CAN1 only listens. CAN2 runs in restricted operation mode:
+/// it acknowledges valid frames (an Ellipse needs a listener to acknowledge it) but cannot send
+/// anything.
 #[embassy_executor::task(pool_size = 2)]
 async fn can_task(bus: u8, mut can: CanPort) {
     let index = usize::from(bus.saturating_sub(1)).min(1);
@@ -906,7 +946,7 @@ async fn session<D: BlockDevice>(card: Card, dev: &mut D, geo: Geometry, beacon:
         }
     });
 
-    let utc = with(|s| s.clock.utc_unix_ms_at(now_us())).unwrap_or(0);
+    let utc = with(|s| stamp_now(&s.clock, now_us()).utc_ms).unwrap_or(0);
     let info = SessionInfo {
         schema: SCHEMA_VERSION,
         firmware: board::FIRMWARE,
@@ -972,13 +1012,40 @@ async fn push_record<D: BlockDevice>(log: &mut CardLog<LOG_DEPTH>, dev: &mut D, 
 /// number (SD1 only; SD2 passes 0), its size and the time since boot, so a card that is prepared
 /// again gets a different identity and blocks from its earlier use are not mistaken for new ones.
 /// The device unique id is not used: reading it faulted on the first board.
-#[cfg(feature = "auto-prepare")]
 fn new_card_id(seed: u32, total_blocks: u64, card: Card) -> u32 {
     let mut h = 0x811C_9DC5_u32 ^ seed ^ card.number();
     for b in now_us().to_le_bytes().iter().chain(total_blocks.to_le_bytes().iter()) {
         h = (h ^ u32::from(*b)).wrapping_mul(0x0100_0193);
     }
     h
+}
+
+/// A card that keeps the logger's heartbeat going while it is read. Following a large file's
+/// FAT chain takes longer than the watchdog allows between heartbeats.
+struct Beating<'a, D> {
+    dev: &'a mut D,
+    beacon: &'a mut Beacon,
+}
+
+impl<D: BlockDevice> BlockDevice for Beating<'_, D> {
+    type Error = D::Error;
+
+    async fn read_block(&mut self, lba: u32, buf: &mut Block) -> Result<(), D::Error> {
+        self.beacon.tick();
+        self.dev.read_block(lba, buf).await
+    }
+
+    async fn write_block(&mut self, lba: u32, data: &Block) -> Result<(), D::Error> {
+        self.beacon.tick();
+        self.dev.write_block(lba, data).await
+    }
+}
+
+/// Report a card that must not be used, then wait to be asked to mount again.
+async fn refuse_card(card: Card, beacon: &mut Beacon) {
+    CARD_CMD[card_index(card)].reset();
+    SUP_EVENTS.send(Event::CardMounted { card, ok: false }).await;
+    wait_mount(card, beacon).await;
 }
 
 /// What happens on one card from mount to fault. Returns when the card must be
@@ -991,24 +1058,60 @@ async fn card_cycle<D: BlockDevice>(
     first_mount: bool,
     beacon: &mut Beacon,
 ) {
-    let geo = Geometry { start_lba: 0, blocks: u32::try_from(total_blocks).unwrap_or(u32::MAX) };
-    #[allow(unused_mut)] // only mutated when the auto-prepare feature is on
+    let whole = u32::try_from(total_blocks).unwrap_or(u32::MAX);
+    // An ordinary FAT32 card with a TELEM.LOG file is logged to inside that file, and the PC can
+    // still read the card. A blank or empty card is used as raw blocks. A card with other files
+    // on it is refused.
+    let found = tel_store::fat::find_log_file(&mut Beating { dev: &mut *dev, beacon: &mut *beacon }, whole).await;
+    let (geo, in_file) = match found {
+        Ok(LogFile::Found(file)) => {
+            info!("card {}: logging into TELEM.LOG ({} MB)", card.number(), file.blocks / 2048);
+            (file, true)
+        }
+        Ok(LogFile::Absent) => (Geometry { start_lba: 0, blocks: whole }, false),
+        // Something else is on the card. Only a log of ours that already starts at block 0 is
+        // carried on; anything else is somebody's files and is not touched.
+        Ok(LogFile::InUse) => {
+            let raw = Geometry { start_lba: 0, blocks: whole };
+            if recover(&mut Beating { dev: &mut *dev, beacon: &mut *beacon }, raw).await.is_err() {
+                warn!("card {}: has files but no TELEM.LOG, NOT recording and not touching it", card.number());
+                return refuse_card(card, beacon).await;
+            }
+            (raw, false)
+        }
+        Ok(LogFile::Unusable(why)) => {
+            warn!(
+                "card {}: TELEM.LOG cannot be used ({}), card left alone: format it and run make-card.py again",
+                card.number(),
+                defmt::Debug2Format(&why)
+            );
+            return refuse_card(card, beacon).await;
+        }
+        Err(_) => {
+            warn!("card {}: could not read the filesystem, card left alone", card.number());
+            return refuse_card(card, beacon).await;
+        }
+    };
     let mut mounted = recover(dev, geo).await;
-    // Plug and play: a card that has never held a log is taken over for logging. Only one case
-    // qualifies, and every doubt leaves the card alone:
-    // * the first mount after power-up (a card that lost its header while logging is suspect,
-    //   for example a fake-capacity card that wrapped a write onto block 0);
+    // Plug and play: a card or file that has never held a log gets a log header. Every doubt
+    // leaves it alone:
+    // * a whole card only with `auto-prepare` and only on the first mount after power-up (a card
+    //   that lost its header while logging is suspect, for example a fake-capacity card that
+    //   wrapped a write onto block 0). Writing inside TELEM.LOG destroys nothing else, so every
+    //   build may do that at any mount;
     // * `recover` says `NotPrepared` (a read error, or a header of another size, is not that);
     // * none of the first four blocks carries the log's magic. `NotPrepared` also covers a damaged
     //   header, a wrong format version and a card a PC re-initialised, and all of those still have
     //   hint or data blocks of ours behind them.
-    #[cfg(feature = "auto-prepare")]
-    if first_mount
+    let may_prepare = in_file || (cfg!(feature = "auto-prepare") && first_mount);
+    if may_prepare
         && matches!(mounted, Err(tel_store::StoreError::Recovery(tel_logfmt::recovery::RecoveryError::NotPrepared)))
     {
         match tel_store::holds_log_blocks(dev, geo).await {
             Ok(false) => {
-                warn!("card {}: no log region, formatting the whole card for logging (auto-prepare)", card.number());
+                if !in_file {
+                    warn!("card {}: no log region, formatting the whole card for logging (auto-prepare)", card.number());
+                }
                 match tel_store::prepare(dev, geo, new_card_id(id_seed, total_blocks, card)).await {
                     Ok(()) => mounted = recover(dev, geo).await,
                     Err(_) => {
@@ -1023,8 +1126,6 @@ async fn card_cycle<D: BlockDevice>(
             Err(_) => warn!("card {}: could not read the first blocks, not formatting", card.number()),
         }
     }
-    #[cfg(not(feature = "auto-prepare"))]
-    let _ = (id_seed, first_mount);
     // Drop any retry request that arrived while this attempt was running.
     CARD_CMD[card_index(card)].reset();
     match mounted {
@@ -1138,57 +1239,94 @@ async fn sd2_task(
     }
 }
 
-// ------------------------------------------------------------------ LEDs
+// ------------------------------------------------------------------ LED
 
-fn to_color(c: LedColor) -> Color {
-    match c {
-        LedColor::Off => Color::Off,
-        LedColor::Red => Color::Red,
-        LedColor::Green => Color::Green,
-        LedColor::Amber => Color::Amber,
+/// The one LED used: LED2, the GNSS position (channel 1 on both drivers).
+const LOCK_LED_CHANNEL: u8 = 1;
+/// Half a bit on the LED bus: 500 us, about 1 kHz.
+const LED_HALF: Duration = Duration::from_micros(500);
+
+/// The LED drivers' I2C bus, bit-banged. On the first board SDA has a poor connection: normal
+/// I2C gets no answer, while a very slow clock with SDA driven push-pull does reach the drivers.
+/// So the writes are blind (acknowledges are not checked) and are repeated to heal any bad one.
+struct LedBus {
+    scl: Flex<'static>,
+    sda: Flex<'static>,
+}
+
+impl LedBus {
+    fn drive(&mut self, high: bool) {
+        self.sda.set_level(if high { Level::High } else { Level::Low });
+        self.sda.set_as_output(Speed::Low);
+    }
+
+    async fn clock(&mut self) {
+        Timer::after(LED_HALF).await;
+        self.scl.set_high();
+        Timer::after(LED_HALF).await;
+        self.scl.set_low();
+        Timer::after(LED_HALF).await;
+    }
+
+    /// One write transaction. SDA is released for each acknowledge bit.
+    async fn write(&mut self, bytes: &[u8]) {
+        self.drive(true);
+        self.scl.set_high();
+        Timer::after(LED_HALF).await;
+        self.drive(false); // start
+        Timer::after(LED_HALF).await;
+        self.scl.set_low();
+        for &byte in bytes {
+            for bit in (0..8).rev() {
+                self.drive((byte >> bit) & 1 == 1);
+                self.clock().await;
+            }
+            self.sda.set_as_input(Pull::Up);
+            self.clock().await;
+        }
+        self.drive(false);
+        Timer::after(LED_HALF).await;
+        self.scl.set_high();
+        Timer::after(LED_HALF).await;
+        self.drive(true); // stop
+        Timer::after(LED_HALF).await;
+    }
+
+    /// Set one driver: the lock LED's die lit or dark, every other output off.
+    async fn set(&mut self, address: u8, lit: bool) {
+        let level = if lit { board::LED_LEVEL } else { 0 };
+        let outputs = if lit { 0b10 << (2 * LOCK_LED_CHANNEL) } else { 0 };
+        // MODE1 = 0 turns the oscillator on; then this channel's duty and the output modes.
+        self.write(&[address << 1, 0x00, 0x00]).await;
+        self.write(&[address << 1, 0x02 + LOCK_LED_CHANNEL, level]).await;
+        self.write(&[address << 1, 0x80 | 0x0C, outputs, 0x00]).await;
     }
 }
 
-/// Paints the status LEDs. The drivers are optional: a bus that does not answer
-/// is retried every few seconds and nothing else waits for it.
+/// LED2 is red without a GNSS fix and green with one. It is solid while a session is being
+/// recorded and blinks when nothing is. Dark means this task is not running: no power, or the
+/// golden logger (which leaves the LEDs alone).
 #[embassy_executor::task]
-async fn led_task(mut bus: i2c::I2c<'static, Blocking, i2c::Master>, mut reset: Output<'static>) {
-    const RETRY: Duration = Duration::from_secs(5);
-    // Repaint now and then even without a change, in case a driver lost its settings.
-    const REFRESH: Duration = Duration::from_secs(2);
-    let mut status = StatusLeds::new(ColorMap { red: board::RED_BANK });
-    let mut colors = [LedColor::Off; LED_COUNT];
-    let mut warned = false;
+async fn led_task(mut bus: LedBus, mut reset: Output<'static>) {
+    let (red, green) = match board::RED_BANK {
+        Bank::Pin1 => (0x40_u8, 0x41_u8),
+        Bank::Pin3 => (0x41, 0x40),
+    };
+    reset.set_low();
+    Timer::after_millis(10).await;
+    reset.set_high();
+    Timer::after_millis(10).await;
+    let mut phase = false;
     loop {
-        reset.set_low();
-        Timer::after_millis(2).await;
-        reset.set_high();
-        Timer::after_millis(5).await;
-        if status.init(&mut bus, &mut Delay).is_err() {
-            if !warned {
-                warn!("LED drivers did not answer, retrying in the background");
-                warned = true;
-            }
-            Timer::after(RETRY).await;
-            continue;
-        }
-        loop {
-            for (i, c) in colors.iter().enumerate() {
-                let _ = status.set(i, to_color(*c), board::LED_LEVEL);
-            }
-            if status.flush(&mut bus).is_err() {
-                break;
-            }
-            match with_timeout(REFRESH, LEDS.wait()).await {
-                Ok(new) => colors = new,
-                Err(_) => {
-                    if status.init(&mut bus, &mut Delay).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        Timer::after(RETRY).await;
+        let locked = GPS_LOCK.load(Ordering::Relaxed);
+        let recording = with(|s| s.recording.contains(&true));
+        phase = !phase;
+        // Dark die first, so the two are never lit together.
+        let (off, on) = if locked { (red, green) } else { (green, red) };
+        bus.set(off, false).await;
+        // Solid while recording; blinking means nothing is being written to a card.
+        bus.set(on, recording || phase).await;
+        Timer::after_millis(500).await;
     }
 }
 
@@ -1226,7 +1364,6 @@ fn supervisor_config() -> SupConfig {
 async fn supervisor_task(mut wdg: IndependentWatchdog<'static, peripherals::IWDG>) {
     let mut sup = Supervisor::new(supervisor_config());
     let mut beacon = Beacon::new(Task::Supervisor);
-    let mut shown = [LedColor::Off; LED_COUNT];
     let mut last_overruns = 0_u32;
     let mut confirmed = false;
     wdg.pet();
@@ -1286,12 +1423,6 @@ async fn supervisor_task(mut wdg: IndependentWatchdog<'static, peripherals::IWDG
                 cortex_m::asm::nop();
             }
         }
-
-        let colors = sup.leds(now);
-        if colors != shown {
-            LEDS.signal(colors);
-            shown = colors;
-        }
     }
 }
 
@@ -1313,16 +1444,16 @@ async fn main(spawner: Spawner) {
         cause
     );
 
-    // Status LEDs, painted by `led_task`.
+    // The GNSS lock LED, driven by `led_task`.
     let led_reset = Output::new(p.PB5, Level::Low, Speed::Low);
-    let mut i2c_cfg = i2c::Config::default();
-    i2c_cfg.frequency = khz(100);
-    // A stuck bus must not hold the CPU for the default second.
-    i2c_cfg.timeout = Duration::from_millis(20);
-    let led_bus = i2c::I2c::new_blocking(p.I2C3, p.PA8, p.PB4, i2c_cfg);
+    let mut scl = Flex::new(p.PA8);
+    scl.set_high();
+    scl.set_as_input_output(Speed::Low); // open drain, R24 pulls it up
+    let led_bus = LedBus { scl, sda: Flex::new(p.PB4) };
 
-    // CAN: receive only. SIL (PA10) low keeps the CAN2 transceiver in normal mode
-    // so it can acknowledge frames (polarity unverified).
+    // CAN: receive only. CAN1 (the car) is in bus monitoring mode: it never drives the bus, not
+    // even to acknowledge. CAN2 acknowledges, which the Ellipse needs. SIL (PA10) low keeps the
+    // CAN2 transceiver in normal mode (polarity unverified).
     let sil = Output::new(p.PA10, Level::Low, Speed::Low);
     core::mem::forget(sil);
     static TX1: StaticCell<can::TxBuf<1>> = StaticCell::new();
@@ -1331,7 +1462,7 @@ async fn main(spawner: Spawner) {
     static RX2: StaticCell<can::RxBuf<CAN_RX_DEPTH>> = StaticCell::new();
     let mut c1 = can::CanConfigurator::new(p.FDCAN1, p.PB8, p.PB7, Irqs);
     c1.set_bitrate(board::CAN1_BITRATE);
-    let can1 = buffer_can(c1.start(can::OperatingMode::RestrictedOperationMode), &TX1, &RX1);
+    let can1 = buffer_can(c1.start(can::OperatingMode::BusMonitoringMode), &TX1, &RX1);
     let mut c2 = can::CanConfigurator::new(p.FDCAN2, p.PB12, p.PB13, Irqs);
     c2.set_bitrate(board::CAN2_BITRATE);
     let can2 = buffer_can(c2.start(can::OperatingMode::RestrictedOperationMode), &TX2, &RX2);

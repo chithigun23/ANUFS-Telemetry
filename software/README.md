@@ -66,14 +66,16 @@ cargo run -p dbc2table -- crates/tel-can-motec/config/motec.csv crates/tel-can-m
 | Record clock | GNSS fix rate, 10 Hz | LC29H(EA) maximum, 100 ms is also its default |
 | On-card format | **Raw 512 byte blocks, not FAT** | See below |
 | Cards | Both slots logged to at once (mirror) | Losing one card does not interrupt logging |
-| CAN | Both buses in restricted operation mode (acknowledge, never transmit), plus a raw frame lane | The Ellipse needs a listener to acknowledge it; the real MoTeC layouts are unknown, so raw frames let them be decoded later |
+| Log rows | One per GNSS fix, grouped by the time field of GGA and RMC; with the clock locked to the pulse, `t_us` and UTC are the instant of the fix | Rows must not depend on when the link happens to go quiet |
+| CAN | CAN1 (the car) in bus monitoring mode: never drives the bus. CAN2 in restricted operation mode (acknowledges, never transmits). Both keep a raw frame lane | The Ellipse needs a listener to acknowledge it; the real MoTeC layouts are unknown, so raw frames let them be decoded later. The golden image still acknowledges on both |
 | Card preparation | The logger formats a card that has no log region, but only on the first mount after power-up and only if none of the first four blocks carries log data (`auto-prepare`, on by default). It never formats on a read error, a region of another size, or a card whose damaged header still has log blocks behind it. `tel-decode prepare` does the same from a PC; `--no-default-features` turns the automatic format off | Plug and play: fit two ordinary cards and flash. The cost is that any card fitted is taken over completely |
 
 ### Why raw blocks instead of FAT
 
 A race car loses power without warning. FAT must update directory and allocation tables to make data visible, so a power cut can lose a whole file or corrupt the volume. The log instead writes each 512 byte block once, never rewrites it, and puts a CRC-32 in it, so a power cut can damage only the block being written and the CRC always shows which. Recovery needs only a few blocks of scanning thanks to two alternating checkpoint ("hint") blocks. The cost: the card is not a normal drive.
 
-- A prepared card shows as **unformatted in Windows. Do not click Format.** Read it with `tel-decode`, which opens the card or an image of it.
+- A FAT32 card set up with `firmware/make-card.py` holds the log in one pre-made file, `TELEM.LOG`. It stays a normal drive and `tel-decode` opens the file directly, with no administrator rights. The blocks inside the file are the same log format.
+- A card used as raw blocks shows as **unformatted in Windows. Do not click Format.** Read it with `tel-decode`, which opens the card or an image of it.
 - Reading a physical card on Windows needs an administrator terminal and a path such as `\\.\PhysicalDrive2`. Safer: make an image first, then run `tel-decode` on the image.
 - `prepare` overwrites the first three blocks of the region. With `--start-lba 0` that is the partition table. To keep a FAT partition for other uses, start the region after it.
 

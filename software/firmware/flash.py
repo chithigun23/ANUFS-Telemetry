@@ -77,6 +77,8 @@ def build_logger(slot, extra_features=()):
         cmd.append("--no-default-features")
         features.append("golden")
         env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "z"
+        # Only the logger's own messages: library and panic text output does not fit the slot.
+        env["DEFMT_LOG"] = "off,telemetry_firmware=info"
     if features:
         cmd += ["--features", ",".join(features)]
     run(cmd, FIRMWARE, env)
