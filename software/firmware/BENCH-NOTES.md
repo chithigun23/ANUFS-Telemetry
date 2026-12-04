@@ -590,3 +590,23 @@ the end with up to 38 satellites.
 | Position (uncorrected, stationary) | median 3 m, worst 11 m from the median |
 | Heading | float only for the first 13 min, then mostly fixed. Fixed baseline wandered 0.27 to 0.45 m and heading about +/-10 deg: do not trust without checking against the real antenna spacing |
 | IMU per row | covers the time between row writes, not exactly 100 ms: about 1 row a second spans 170 ms or more, 59 rows have no IMU values (the samples are in a neighbouring row) |
+
+### 10.18 Golden rebuilt from the race code and recovery retested, 2026-12-04
+`python flash.py --new-golden` at 551c959: main CRC 565fc44f (unchanged), golden CRC 42631cd4
+(95152 of 106480 bytes), so golden now has the one-row-per-fix logic and listen-only CAN1. Probe
+connected, **no SD card in either slot**.
+
+| Test | Result |
+|---|---|
+| Normal image | Main starts, "healthy for 60 s", crash count 0 |
+| One bit flipped in main | Golden starts (cause 276), healthy 60 s |
+| Main panics at 20 s | Golden after 3 strikes (cause 273), healthy |
+| Main hangs at 20 s | Golden after 3 strikes (cause 273), healthy |
+| One bit flipped in golden | Main starts, healthy 60 s |
+| Normal images restored | VTOR 0x08002000, strikes 0, healthy 60 s |
+| PC tests, clippy | 374 pass, clean |
+
+Card fitted afterwards: golden (one bit flipped in main) found `TELEM.LOG`, opened session 8 and
+was healthy at 60 s; the restored main image then found session 8 on the card and opened session 9.
+Not read back on the PC. Golden never configures the GNSS module, so after a module power cycle it
+logs no heading (`$PQTMTAR` stays off).

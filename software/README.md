@@ -67,7 +67,7 @@ cargo run -p dbc2table -- crates/tel-can-motec/config/motec.csv crates/tel-can-m
 | On-card format | **Raw 512 byte blocks, not FAT** | See below |
 | Cards | Both slots logged to at once (mirror) | Losing one card does not interrupt logging |
 | Log rows | One per GNSS fix, grouped by the time field of GGA and RMC; with the clock locked to the pulse, `t_us` and UTC are the instant of the fix | Rows must not depend on when the link happens to go quiet |
-| CAN | CAN1 (the car) in bus monitoring mode: never drives the bus. CAN2 in restricted operation mode (acknowledges, never transmits). Both keep a raw frame lane | The Ellipse needs a listener to acknowledge it; the real MoTeC layouts are unknown, so raw frames let them be decoded later. The golden image still acknowledges on both |
+| CAN | CAN1 (the car) in bus monitoring mode: never drives the bus. CAN2 in restricted operation mode (acknowledges, never transmits). Both keep a raw frame lane | The Ellipse needs a listener to acknowledge it; the real MoTeC layouts are unknown, so raw frames let them be decoded later. |
 | Card preparation | The logger formats a card that has no log region, but only on the first mount after power-up and only if none of the first four blocks carries log data (`auto-prepare`, on by default). It never formats on a read error, a region of another size, or a card whose damaged header still has log blocks behind it. `tel-decode prepare` does the same from a PC; `--no-default-features` turns the automatic format off | Plug and play: fit two ordinary cards and flash. The cost is that any card fitted is taken over completely |
 
 ### Why raw blocks instead of FAT
